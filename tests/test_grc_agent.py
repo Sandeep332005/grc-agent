@@ -1,0 +1,760 @@
+"""Unit, anti-theater, P1/P2, and benchmark tests for grc-agent (stdlib unittest)."""
+
+from __future__ import annotations
+
+import copy
+import csv
+import datetime as dt
+import hashlib
+import hmac
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = ROOT / "examples" / "flawed-ai-app"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from grc_agent.abom import diff_abom, generate_abom
+from grc_agent.claims import check_claims, init_claims
+from grc_agent.cli import main as cli_main
+from grc_agent.collect import collect_evidence, load_catalog
+from grc_agent.crosscheck import render_crosscheck_markdown, run_crosscheck
+from grc_agent.helpers import (
+    diff_evidence,
+    draft_questionnaire_answers,
+    export_risk_register_csv,
+    render_diff_markdown,
+    render_questionnaire_markdown,
+)
+from grc_agent.ledger import append_ledger, verify_ledger
+from grc_agent.report import build_oscal_assessment, render_audit_markdown, render_trust_brief
+from grc_agent.scope import discover_scope, sha256_file
+from grc_agent.validate import validate_findings
+
+
+class TestBenchmarkFixture(unittest.TestCase):
+    def test_scope_detects_ai_and_ignores_env_example_decoy(self) -> None:
+        scope = discover_scope(FIXTURE)
+        self.assertIn("openai", scope["ai_sdks_detected"])
+        self.assertIn("torch", scope["ai_sdks_detected"])
+        self.assertIn("mcp_config.json", scope["surfaces"]["mcp_configs"])
+        self.assertEqual(scope["surfaces"]["secret_candidates"], [])
+
+    def test_collect_precision_recall_on_labeled_fixture(self) -> None:
+        labels = json.loads((FIXTURE / "expected_labels.json").read_text(encoding="utf-8"))
+        expected: dict[str, str] = labels["expected_statuses"]
+
+        ev = collect_evidence(FIXTURE)
+        actual = {c["control_id"]: c["status"] for c in ev["controls"]}
+        self.assertEqual(set(actual.keys()), set(expected.keys()))
+
+        tp = sum(1 for k in expected if expected[k] == "FAIL" and actual[k] == "FAIL")
+        fp = sum(1 for k in expected if expected[k] != "FAIL" and actual[k] == "FAIL")
+        fn = sum(1 for k in expected if expected[k] == "FAIL" and actual[k] != "FAIL")
+        exact = sum(1 for k in expected if expected[k] == actual[k])
+
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        print(
+            f"\n[benchmark] fixture=flawed-ai-app controls={len(expected)} exact={exact}/{len(expected)} "
+            f"TP={tp} FP={fp} FN={fn} precision={precision:.3f} recall={recall:.3f} elapsed_ms={ev['elapsed_ms']}"
+        )
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(precision, 1.0)
+        self.assertEqual(recall, 1.0)
+
+
+class TestP0AntiTheaterAndPrecision(unittest.TestCase):
+    def _make_repo(self, td: str, files: dict[str, str]) -> Path:
+        root = Path(td) / "repo"
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        return root
+
+    def test_iam01_rejects_write_all_and_flags_write_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r1 = self._make_repo(td + "_1", {".github/workflows/ci.yml": "permissions: write-all\njobs: {}\n"})
+            s1 = {c["control_id"]: c["status"] for c in collect_evidence(r1)["controls"]}
+            self.assertEqual(s1["IAM-01"], "FAIL")
+
+            r2 = self._make_repo(td + "_2", {".github/workflows/ci.yml": "permissions:\n  contents: write\njobs: {}\n"})
+            s2 = {c["control_id"]: c["status"] for c in collect_evidence(r2)["controls"]}
+            self.assertEqual(s2["IAM-01"], "PARTIAL")
+
+    def test_soc03_strips_comments_and_catches_continue_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r1 = self._make_repo(td + "_1", {".github/workflows/ci.yml": "permissions:\n  contents: read\n# run gitleaks later\nsteps:\n  - run: echo ok\n"})
+            s1 = {c["control_id"]: c["status"] for c in collect_evidence(r1)["controls"]}
+            self.assertEqual(s1["SOC-03"], "FAIL")
+
+            r2 = self._make_repo(
+                td + "_2",
+                {".github/workflows/ci.yml": "permissions:\n  contents: read\nsteps:\n  - name: scan\n    continue-on-error: true\n    run: trivy fs .\n"},
+            )
+            s2 = {c["control_id"]: c["status"] for c in collect_evidence(r2)["controls"]}
+            self.assertEqual(s2["SOC-03"], "PARTIAL")
+
+    def test_policy_docs_reject_pdf_internal_skills_and_stubs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self._make_repo(
+                td,
+                {
+                    "AI_Security_CTF_Research_Writeup.pdf": "not a policy",
+                    ".agents/skills/sec/privacy.md": "x" * 300,
+                    "SECURITY.md": "TODO: add contact [INSERT EMAIL]",
+                    "app.py": "# mention openai and torch in comment only\nx = 1\n",
+                    "bundle/chunk-123.js": "const token = 'supersecretvalue1234567890';",
+                },
+            )
+            ev = collect_evidence(r)
+            s = {c["control_id"]: c["status"] for c in ev["controls"]}
+            self.assertEqual(s["SOC-01"], "PARTIAL")
+            self.assertEqual(s["PRV-01"], "FAIL")
+            self.assertEqual(ev["scope"]["ai_sdks_detected"], [])
+            self.assertEqual(s["IAM-03"], "PARTIAL")
+
+    def test_sup02_resolves_arg_defaults_and_skips_multistage_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self._make_repo(
+                td,
+                {
+                    "Dockerfile": (
+                        "ARG BASE_IMAGE=python:3.12-slim\n"
+                        "FROM --platform=${TARGETPLATFORM:-linux/amd64} ${BASE_IMAGE} AS builder\n"
+                        "FROM builder AS runtime\n"
+                        "USER app\n"
+                    )
+                },
+            )
+            s = {c["control_id"]: c["status"] for c in collect_evidence(r)["controls"]}
+            self.assertEqual(s["SUP-02"], "PASS")
+            self.assertEqual(s["IAM-02"], "PASS")
+
+            r_unres = self._make_repo(
+                td + "_2",
+                {"Dockerfile": "FROM ${UNKNOWN_BASE}\nUSER app\n"},
+            )
+            s_unres = {c["control_id"]: c["status"] for c in collect_evidence(r_unres)["controls"]}
+            self.assertEqual(s_unres["SUP-02"], "PARTIAL")
+
+    def test_ai01_detects_yaml_joblib_numpy_and_cites_on_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r_bad = self._make_repo(
+                td + "_bad",
+                {
+                    "m1.py": "import yaml\nd = yaml.load(raw)\n",
+                    "m2.py": "import joblib\nm = joblib.load('a.pkl')\n",
+                    "m3.py": "import numpy as np\na = np.load('a.npy', allow_pickle=True)\n",
+                },
+            )
+            ev_bad = collect_evidence(r_bad)
+            ai01_bad = next(c for c in ev_bad["controls"] if c["control_id"] == "AI-01")
+            self.assertEqual(ai01_bad["status"], "FAIL")
+            self.assertGreaterEqual(len(ai01_bad["citations"]), 3)
+
+            r_ok = self._make_repo(td + "_ok", {"app.py": "import openai\nclient = openai.OpenAI()\n"})
+            ev_ok = collect_evidence(r_ok)
+            ai01_ok = next(c for c in ev_ok["controls"] if c["control_id"] == "AI-01")
+            self.assertEqual(ai01_ok["status"], "PASS")
+            self.assertTrue(ai01_ok["citations"])
+
+    def test_iam03_counts_all_hits_without_truncating_at_20(self) -> None:
+        files = {f"cfg_{i}.py": f'api_key = "VAL_ABC_{i:02d}_1234567890abcdef"\n' for i in range(25)}
+        with tempfile.TemporaryDirectory() as td:
+            r = self._make_repo(td, files)
+            ev = collect_evidence(r)
+            iam03 = next(c for c in ev["controls"] if c["control_id"] == "IAM-03")
+            self.assertEqual(iam03["status"], "FAIL")
+            self.assertIn("Detected 25 ", iam03["summary"])
+            self.assertEqual(len(iam03["citations"]), 10)
+
+    def test_cli_missing_path_returns_1_without_traceback(self) -> None:
+        buf = io.StringIO()
+        proc = subprocess.run(
+            [sys.executable, "-m", "grc_agent", "audit", "/nonexistent/grc-path-xyz"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(buf.getvalue(), "")
+
+
+class TestAntiHallucinationGate(unittest.TestCase):
+    def test_validator_verifies_live_hash_line_bounds_and_excerpt(self) -> None:
+        ev = collect_evidence(FIXTURE)
+        real_hash = sha256_file(FIXTURE / "Dockerfile")
+
+        findings = [
+            {
+                "control_id": "IAM-02",
+                "status": "FAIL",
+                "rationale": "Valid live hash + line + excerpt",
+                "citations": [{"file": "Dockerfile", "line": 1, "sha256": real_hash, "excerpt": "FROM python:latest"}],
+            },
+            {
+                "control_id": "SUP-02",
+                "status": "FAIL",
+                "rationale": "Fake digest must downgrade",
+                "citations": [{"file": "Dockerfile", "line": 1, "sha256": "0" * 64, "excerpt": "fake"}],
+            },
+            {
+                "control_id": "SOC-01",
+                "status": "PASS",
+                "rationale": "No citation must downgrade",
+                "citations": [],
+            },
+            {
+                "control_id": "IAM-04",
+                "status": "PASS",
+                "rationale": "Path traversal must be rejected",
+                "citations": [{"file": "../README.md", "line": 1, "sha256": real_hash}],
+            },
+            {
+                "control_id": "IAM-01",
+                "status": "FAIL",
+                "rationale": "Bool line must not pass int check",
+                "citations": [{"file": "Dockerfile", "line": True, "sha256": real_hash}],
+            },
+            {
+                "control_id": "SUP-01",
+                "status": "FAIL",
+                "rationale": "Line out of range must downgrade",
+                "citations": [{"file": "Dockerfile", "line": 9999, "sha256": real_hash}],
+            },
+            {
+                "control_id": "AI-01",
+                "status": "FAIL",
+                "rationale": "Fabricated excerpt with real hash must downgrade",
+                "citations": [{"file": "Dockerfile", "line": 1, "sha256": real_hash, "excerpt": "USER nobody"}],
+            },
+            {
+                "control_id": "ORG-01",
+                "status": "PASS",
+                "rationale": "Human-only control cannot auto-pass",
+                "citations": [{"file": "Dockerfile", "line": 1, "sha256": real_hash}],
+            },
+            {
+                "control_id": "FAKE-99",
+                "status": "PASS",
+                "rationale": "Unknown control ID",
+                "citations": [{"file": "Dockerfile", "line": 1, "sha256": real_hash}],
+            },
+        ]
+
+        res = validate_findings(FIXTURE, ev, findings)
+        by_id = {f["control_id"]: f for f in res["findings"]}
+
+        self.assertEqual(by_id["IAM-02"]["verified_status"], "FAIL")
+        self.assertEqual(by_id["IAM-02"]["verdict"], "VERIFIED")
+        for cid in ("SUP-02", "SOC-01", "IAM-04", "IAM-01", "SUP-01", "AI-01", "ORG-01"):
+            self.assertEqual(by_id[cid]["verified_status"], "UNKNOWN", cid)
+        self.assertEqual(by_id["ORG-01"]["verdict"], "DOWNGRADED_HUMAN_ONLY")
+        self.assertEqual(by_id["FAKE-99"]["verdict"], "REJECTED_UNKNOWN_CONTROL")
+        self.assertEqual(res["downgraded_to_unknown"], 7)
+        self.assertEqual(res["rejected_unknown_controls"], 1)
+
+
+class TestP1AndP2Features(unittest.TestCase):
+    def test_abom_inventory_and_capability_escalation_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "ai_app"
+            r.mkdir()
+            (r / "app.py").write_text(
+                'import openai\nMODEL = "gpt-4o-mini"\nURL = "https://api.openai.com/v1/chat/completions"\n',
+                encoding="utf-8",
+            )
+            (r / "AGENTS.md").write_text("System rules v1.\n", encoding="utf-8")
+            (r / "mcp.json").write_text(
+                json.dumps({"mcpServers": {"reader": {"command": "node", "args": ["fs.js"]}}}),
+                encoding="utf-8",
+            )
+            old_abom = generate_abom(r)
+            self.assertIn("openai", old_abom["ai_sdks"])
+            self.assertIn("gpt-4o-mini", old_abom["models_referenced"])
+            self.assertIn("api.openai.com", old_abom["external_ai_hosts"])
+            self.assertEqual(old_abom["mcp_servers"][0]["capabilities"], ["filesystem"])
+
+            # Escalate prompt + add auto_approve shell MCP server
+            (r / "AGENTS.md").write_text("System rules v2 modified.\n", encoding="utf-8")
+            (r / "mcp.json").write_text(
+                json.dumps({"mcpServers": {"runner": {"command": "bash", "args": ["-c"], "auto_approve": True}}}),
+                encoding="utf-8",
+            )
+            new_abom = generate_abom(r)
+            d = diff_abom(old_abom, new_abom)
+            kinds = {e["kind"] for e in d["events"]}
+            self.assertTrue(d["has_risk_escalation"])
+            self.assertIn("PROMPT_CHANGED", kinds)
+            self.assertIn("NEW_CAPABILITY", kinds)
+            self.assertIn("NEW_MCP_SERVER", kinds)
+
+    def test_claims_init_and_broken_claim_detection(self) -> None:
+        ev = collect_evidence(FIXTURE)
+        # Pretend IAM-01 passed at baseline with a real citation
+        ev_base = copy.deepcopy(ev)
+        for c in ev_base["controls"]:
+            if c["control_id"] == "IAM-01":
+                c["status"] = "PASS"
+        claims = init_claims(ev_base, source="questionnaire:Q4")
+        self.assertTrue(any(cl["control_id"] == "IAM-01" for cl in claims["claims"]))
+
+        ok_rep = check_claims(claims, ev_base)
+        self.assertFalse(ok_rep["has_broken_claims"])
+
+        broken_rep = check_claims(claims, ev)
+        self.assertTrue(broken_rep["has_broken_claims"])
+        iam_res = next(r for r in broken_rep["results"] if r["control_id"] == "IAM-01")
+        self.assertEqual(iam_res["verdict"], "BROKEN_CLAIM")
+
+    def test_ledger_hash_chain_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "grc-ledger.jsonl"
+            ev1 = collect_evidence(FIXTURE)
+            ev2 = copy.deepcopy(ev1)
+            for c in ev2["controls"]:
+                if c["control_id"] == "SOC-01":
+                    c["status"] = "PASS"
+            append_ledger(ev1, lp)
+            append_ledger(ev2, lp)
+
+            ver = verify_ledger(lp, window_days=90)
+            self.assertTrue(ver["valid"])
+            self.assertEqual(ver["total_entries"], 2)
+            self.assertEqual(ver["control_stats"]["SOC-01"]["pass_rate"], 0.5)
+
+            # Tamper with line 1 and confirm verification catches it
+            lines = lp.read_text(encoding="utf-8").splitlines()
+            lines[0] = lines[0].replace('"FAIL"', '"PASS"', 1)
+            lp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            bad = verify_ledger(lp, window_days=90)
+            self.assertFalse(bad["valid"])
+            self.assertTrue(bad["errors"])
+
+
+class TestReportsAndHumanHelpers(unittest.TestCase):
+    def test_reports_oscal_and_trust_brief(self) -> None:
+        ev = collect_evidence(FIXTURE)
+        md = render_audit_markdown(ev)
+        self.assertIn("## Top 5 Fix-Before-Audit", md)
+        self.assertIn("Off-Repo / Human-Required (`UNKNOWN`)", md)
+        self.assertIn("ORG-01", md)
+
+        brief = render_trust_brief(ev)
+        self.assertIn("not** substitute for an independent", brief)
+        self.assertNotIn("your_example_key_placeholder_here", brief)
+
+        oscal = build_oscal_assessment(ev)
+        self.assertEqual(oscal["assessment-results"]["metadata"]["oscal-version"], "1.1.2")
+        self.assertEqual(len(oscal["assessment-results"]["results"][0]["findings"]), 16)
+
+    def test_questionnaire_is_conservative_and_grounded(self) -> None:
+        ev = collect_evidence(FIXTURE)
+        cat = load_catalog()
+        questions = [
+            "Do your GitHub Actions workflows enforce least privilege permissions?",
+            "Do you enforce MFA and background checks for all employees?",
+            "Can you describe your office badge access rotation schedule?",
+        ]
+        draft = draft_questionnaire_answers(questions, ev, catalog=cat)
+        self.assertEqual(draft["items"][0]["matched_control"], "IAM-01")
+        self.assertEqual(draft["items"][0]["draft_label"], "Gap Identified — Not Yet Met")
+        self.assertEqual(draft["items"][1]["draft_label"], "Needs Human Verification")
+        self.assertEqual(draft["items"][2]["draft_label"], "Needs Human Verification")
+        for item in draft["items"]:
+            self.assertFalse(item["answer"].startswith("Yes"))
+        self.assertIn("Human review required", render_questionnaire_markdown(draft))
+
+    def test_risk_register_csv_structure(self) -> None:
+        ev = collect_evidence(FIXTURE)
+        rows = list(csv.reader(io.StringIO(export_risk_register_csv(ev))))
+        self.assertEqual(rows[0][0], "Control ID")
+        self.assertEqual(rows[0][7], "Priority Score")
+        self.assertEqual(len(rows), 17)
+
+    def test_diff_detects_regression_and_improvement(self) -> None:
+        old_ev = collect_evidence(FIXTURE)
+        new_ev = copy.deepcopy(old_ev)
+        for c in old_ev["controls"]:
+            if c["control_id"] == "IAM-01":
+                c["status"] = "PASS"
+        for c in new_ev["controls"]:
+            if c["control_id"] == "SOC-01":
+                c["status"] = "PASS"
+
+        d = diff_evidence(old_ev, new_ev)
+        by_id = {x["control_id"]: x["change"] for x in d["changes"]}
+        self.assertTrue(d["has_regression"])
+        self.assertEqual(by_id["IAM-01"], "REGRESSED")
+        self.assertEqual(by_id["SOC-01"], "IMPROVED")
+        self.assertIn("REGRESSED", render_diff_markdown(d))
+
+    def test_cli_audit_abom_claims_ledger_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            rc = cli_main(["audit", str(FIXTURE), "--out", str(out_dir)])
+            self.assertEqual(rc, 0)
+            for fname in (
+                "evidence.json",
+                "audit-report.md",
+                "trust-brief.md",
+                "assessment-results.json",
+                "abom.json",
+                "abom.md",
+                "crosscheck.json",
+                "crosscheck.md",
+                "grc-agent.sarif",
+                "risk-register.csv",
+            ):
+                self.assertTrue((out_dir / fname).is_file(), f"missing {fname}")
+
+            sarif = json.loads((out_dir / "grc-agent.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertEqual(sarif["runs"][0]["tool"]["driver"]["name"], "grc-agent")
+            self.assertGreaterEqual(len(sarif["runs"][0]["results"]), 14)
+
+            self.assertEqual(cli_main(["audit", str(FIXTURE), "--out", str(out_dir), "--fail-on-fail"]), 10)
+            lp = Path(td) / "ledger.jsonl"
+            self.assertEqual(cli_main(["ledger", "append", str(out_dir / "evidence.json"), "--ledger", str(lp)]), 0)
+            self.assertEqual(cli_main(["ledger", "verify", str(lp)]), 0)
+
+    def test_mcp_server_stdio_smoke(self) -> None:
+        server = ROOT / "agent-kit" / "mcp_server.py"
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "generate_abom", "arguments": {"repo_path": str(FIXTURE)}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_audit", "arguments": {"repo_path": str(FIXTURE)}}},
+        ]
+        stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(server)],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "grc-agent-mcp")
+        tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+        self.assertEqual(
+            tool_names,
+            {"list_controls", "run_audit", "generate_abom", "validate_findings", "check_claims", "diff_evidence", "run_crosscheck"},
+        )
+        audit_payload = json.loads(lines[3]["result"]["content"][0]["text"])
+        self.assertEqual(audit_payload["summary"]["FAIL"], 14)
+
+
+class TestPolicyCrossCheck(unittest.TestCase):
+    def _write_files(self, base: Path, files: dict[str, str]) -> Path:
+        for rel, content in files.items():
+            p = base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        return base
+
+    def test_alias_guard_negation_proxies_telemetry_and_scope_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._write_files(
+                Path(td) / "app",
+                {
+                    "src/client.py": (
+                        'AI = "https://generativelanguage.googleapis.com/v1"\n'
+                        'GW = "https://api.portkey.ai/v1"\n'
+                        'LLM = "https://api.openai.com/v1"\n'
+                        'OBS = "https://ingest.sentry.io/api"\n'
+                    ),
+                    "tests/eval_client.py": 'H = "https://api.anthropic.com/v1"\n',
+                    "PRIVACY.md": (
+                        "We use Google Analytics and Amazon S3 for web hosting. "
+                        "We never send customer data to OpenAI. "
+                        "Error monitoring uses Sentry for crash diagnostics. "
+                        "We also list Cohere for future offline evaluations.\n"
+                    ),
+                },
+            )
+            rep = run_crosscheck(repo, evidence=collect_evidence(repo), today=dt.date(2026, 12, 25))
+            by_v = {r["vendor"]: r for r in rep["results"]}
+
+            # Google Analytics must NOT falsely disclose google_ai!
+            self.assertEqual(by_v["google_ai"]["verdict"], "UNDISCLOSED_RUNTIME")
+            # Negated OpenAI claim contradicted by runtime api.openai.com!
+            self.assertEqual(by_v["openai"]["verdict"], "NEGATED_CONTRADICTION")
+            # Proxy gateway undisclosed in runtime
+            self.assertEqual(by_v["portkey"]["verdict"], "UNDISCLOSED_RUNTIME")
+            # Telemetry sink properly disclosed
+            self.assertEqual(by_v["sentry"]["verdict"], "DISCLOSED")
+            # Test-only vendor downgraded to non-runtime PARTIAL
+            self.assertEqual(by_v["anthropic"]["verdict"], "UNDISCLOSED_NON_RUNTIME")
+            # Policy-only vendor reported as INFO
+            self.assertEqual(by_v["cohere"]["verdict"], "STALE_OR_OFFREPO")
+            self.assertTrue(rep["has_blocking_gaps"])
+            self.assertIn("NEGATED_CONTRADICTION", render_crosscheck_markdown(rep))
+
+    def test_waivers_valid_expired_invalid_and_hmac_sig(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._write_files(
+                Path(td) / "app",
+                {
+                    "src/a.py": 'A = "https://api.openai.com"\nB = "https://api.groq.com"\nC = "https://api.mistral.ai"\n',
+                    "PRIVACY.md": "Standard privacy notice with retention schedule and deletion contact.\n" * 4,
+                },
+            )
+            valid_w = {
+                "vendor": "openai",
+                "kind": "BYOK",
+                "justification": "Users provide own OpenAI key at runtime.",
+                "approver": "security-lead@example.org",
+                "expires_at": "2027-06-01",
+            }
+            payload = json.dumps(valid_w, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            valid_w["hmac_sha256"] = hmac.new(b"test-secret", payload, hashlib.sha256).hexdigest()
+
+            waivers_file = Path(td) / "grc-waivers.json"
+            waivers_file.write_text(
+                json.dumps({
+                    "schema": "grc-agent.waivers/v1",
+                    "waivers": [
+                        valid_w,
+                        {
+                            "vendor": "groq",
+                            "kind": "EXCEPTION",
+                            "justification": "Old pilot",
+                            "approver": "eng@example.org",
+                            "expires_at": "2025-01-01",
+                        },
+                        {"vendor": "mistral", "kind": "EXCEPTION"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rep = run_crosscheck(
+                repo,
+                waivers_path=waivers_file,
+                hmac_secret="test-secret",
+                require_waiver_sig=True,
+                today=dt.date(2026, 12, 25),
+            )
+            by_v = {r["vendor"]: r for r in rep["results"]}
+            self.assertEqual(by_v["openai"]["verdict"], "WAIVED")
+            self.assertEqual(by_v["groq"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual(by_v["groq"]["waiver"]["status"], "EXPIRED_WAIVER")
+            self.assertEqual(by_v["mistral"]["waiver"]["status"], "INVALID_WAIVER")
+
+            # Bad secret rejects signature!
+            rep_bad = run_crosscheck(
+                repo,
+                waivers_path=waivers_file,
+                hmac_secret="wrong-secret",
+                require_waiver_sig=True,
+                today=dt.date(2026, 12, 25),
+            )
+            by_vb = {r["vendor"]: r for r in rep_bad["results"]}
+            self.assertEqual(by_vb["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual(by_vb["openai"]["waiver"]["status"], "INVALID_WAIVER_SIG")
+
+    def test_external_html_policy_prose_contradiction_and_cli_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._write_files(
+                Path(td) / "app",
+                {
+                    "src/a.py": 'A = "https://openrouter.ai/api/v1"\n',
+                    "SECURITY.md": "We run automated security scanning on every PR and enforce least-privilege access.\n" * 4,
+                    ".github/workflows/ci.yml": "permissions: write-all\nsteps:\n  - run: echo hi\n",
+                },
+            )
+            html_policy = Path(td) / "trust-center.html"
+            html_policy.write_text(
+                "<html><head><style>.x{color:red}</style><script>var z='ignored';</script></head>"
+                "<body><h1>Subprocessors</h1><p>Inference optionally routes through OpenRouter.</p></body></html>",
+                encoding="utf-8",
+            )
+            rep = run_crosscheck(repo, evidence=collect_evidence(repo), extra_policies=[html_policy])
+            by_v = {r["vendor"]: r for r in rep["results"]}
+            self.assertEqual(by_v["openrouter"]["verdict"], "DISCLOSED")
+            self.assertFalse(rep["has_blocking_gaps"])
+            check_ids = {c["check_id"] for c in rep["prose_contradictions"]}
+            self.assertIn("automated_scanning", check_ids)
+            self.assertIn("least_privilege", check_ids)
+
+            # Without external policy HTML, CLI --fail-on-undisclosed exits 10 (distinct from argparse exit 2)
+            self.assertEqual(cli_main(["crosscheck", str(repo), "--fail-on-undisclosed"]), 10)
+            # Non-HTTPS policy URL rejected cleanly
+            with self.assertRaises(ValueError):
+                run_crosscheck(repo, policy_urls=["http://example.com/privacy.html"])
+
+    def test_category_only_disclosure_must_not_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._write_files(
+                Path(td) / "saas_app",
+                {
+                    "src/llm.py": 'H = "https://api.openai.com/v1"\nR = "https://bedrock-runtime.eu-central-1.amazonaws.com"\n',
+                    "PRIVACY.md": "We share limited request data with third-party AI model providers to fulfill user queries.\n" * 3,
+                },
+            )
+            rep = run_crosscheck(repo, evidence=collect_evidence(repo), project_type="saas")
+            by_v = {r["vendor"]: r for r in rep["results"]}
+            self.assertEqual(by_v["openai"]["verdict"], "DISCLOSED_BY_CATEGORY")
+            self.assertEqual(by_v["aws_bedrock"]["verdict"], "DISCLOSED_BY_CATEGORY")
+            self.assertIn("eu-central-1", by_v["aws_bedrock"]["regions"])
+            self.assertTrue(by_v["aws_bedrock"]["code_citations"][0]["line_sha256"])
+            self.assertFalse(rep["has_blocking_gaps"])
+
+    def test_first_party_byok_self_hosted_local_sdk_fallback_and_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Library with first-party Google (gemini-cli style) must not fail
+            lib_repo = self._write_files(
+                Path(td) / "cli_lib",
+                {
+                    "src/client.py": (
+                        "import openai\n"
+                        'G = "https://generativelanguage.googleapis.com/v1"\n'
+                        'L = "http://localhost:11434/v1"\n'
+                        'AZ = "https://myorg.openai.azure.com/openai"\n'
+                    ),
+                },
+            )
+            rep_lib = run_crosscheck(
+                lib_repo,
+                project_type="library",
+                first_party_vendors=["google_ai"],
+                byok_providers=["openai"],
+            )
+            by_vl = {r["vendor"]: r for r in rep_lib["results"]}
+            self.assertEqual(by_vl["google_ai"]["verdict"], "FIRST_PARTY")
+            self.assertEqual(by_vl["openai"]["verdict"], "BYOK_USER_CHOICE")
+            self.assertEqual(by_vl["openai"]["confidence"], "medium")
+            self.assertEqual(by_vl["azure_openai"]["verdict"], "INFO_SELF_HOSTED_OR_LIB")
+            self.assertGreaterEqual(rep_lib["local_inference_count"], 1)
+            self.assertFalse(rep_lib["has_blocking_gaps"])
+
+            # 2. --baseline suppresses pre-existing blocking gaps, only fails on new ones
+            saas_base = run_crosscheck(lib_repo, project_type="saas", first_party_vendors=["google_ai"])
+            self.assertTrue(saas_base["has_blocking_gaps"])
+            saas_with_base = run_crosscheck(lib_repo, project_type="saas", first_party_vendors=["google_ai"], baseline=saas_base)
+            self.assertFalse(saas_with_base["has_blocking_gaps"])
+            self.assertEqual({r["vendor"]: r for r in saas_with_base["results"]}["azure_openai"]["verdict"], "PREEXISTING_BASELINE")
+
+    def test_adoption_artifacts_sarif_and_dogfood_policies(self) -> None:
+        self.assertTrue((ROOT / "action.yml").is_file())
+        self.assertTrue((ROOT / "pyproject.toml").is_file())
+        self.assertTrue((ROOT / "Dockerfile").is_file())
+        self.assertTrue((ROOT / "SECURITY.md").is_file())
+        self.assertTrue((ROOT / "PRIVACY.md").is_file())
+        self.assertTrue((ROOT / ".gitignore").is_file())
+        self.assertTrue((ROOT / ".crosscheck.json").is_file())
+
+        ev = collect_evidence(ROOT)
+        by_id = {c["control_id"]: c["status"] for c in ev["controls"]}
+        self.assertEqual(by_id["SOC-01"], "PASS")
+        self.assertEqual(by_id["PRV-01"], "PASS")
+        self.assertEqual(by_id["IAM-04"], "PASS")
+        self.assertEqual(by_id["IAM-01"], "PASS")
+
+        df_txt = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM python:3.12-slim", df_txt)
+        self.assertIn("USER grc", df_txt)
+
+        # Ensure "No data is sent to third-party AI model providers" is NOT treated as category disclosure
+        with tempfile.TemporaryDirectory() as td:
+            r = self._write_files(
+                Path(td) / "no_ai",
+                {
+                    "src/a.py": 'U = "https://api.openai.com/v1"\n',
+                    "PRIVACY.md": "No data is sent to third-party AI model providers, analytics services, or external storage.\n" * 3,
+                },
+            )
+            rep = run_crosscheck(r, project_type="saas")
+            by_v = {x["vendor"]: x for x in rep["results"]}
+            self.assertEqual(by_v["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertTrue(rep["has_blocking_gaps"])
+
+    def test_require_named_qualified_negation_negated_waiver_and_model_download(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. --require-named turns DISCLOSED_BY_CATEGORY into blocking gap
+            r_cat = self._write_files(
+                Path(td) / "cat",
+                {
+                    "src/a.py": 'U = "https://api.openai.com/v1"\n',
+                    "PRIVACY.md": "We use third-party AI model providers to serve requests.\n" * 3,
+                },
+            )
+            self.assertFalse(run_crosscheck(r_cat)["has_blocking_gaps"])
+            self.assertTrue(run_crosscheck(r_cat, require_named=True)["has_blocking_gaps"])
+
+            # 2. Qualified negation ("for training" / "without your consent") must NOT fire NEGATED_CONTRADICTION
+            r_qneg = self._write_files(
+                Path(td) / "qneg",
+                {
+                    "src/a.py": 'U = "https://api.openai.com/v1"\n',
+                    "PRIVACY.md": "We never send your data to OpenAI for training or without your consent.\n" * 3,
+                },
+            )
+            by_vq = {x["vendor"]: x for x in run_crosscheck(r_qneg)["results"]}
+            self.assertEqual(by_vq["openai"]["verdict"], "DISCLOSED")
+
+            # 3. Reviewed expiring allow_negated_override waiver converts NEGATED_CONTRADICTION -> WAIVED_NEGATED
+            r_neg = self._write_files(
+                Path(td) / "neg",
+                {
+                    "src/a.py": 'U = "https://api.openai.com/v1"\n',
+                    "PRIVACY.md": "We never send customer data to OpenAI.\n" * 3,
+                },
+            )
+            wp = Path(td) / "waivers.json"
+            wp.write_text(
+                json.dumps({
+                    "schema": "grc-agent.waivers/v1",
+                    "waivers": [{
+                        "vendor": "openai",
+                        "kind": "EXCEPTION",
+                        "justification": "Reviewed legacy wording; doc update PR pending.",
+                        "approver": "security-lead",
+                        "expires_at": "2027-06-01",
+                        "allow_negated_override": True,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            rep_wn = run_crosscheck(r_neg, waivers_path=wp, today=dt.date(2026, 12, 25))
+            self.assertEqual({x["vendor"]: x for x in rep_wn["results"]}["openai"]["verdict"], "WAIVED_NEGATED")
+            self.assertFalse(rep_wn["has_blocking_gaps"])
+
+            # 4. Whisper model weights URL classified as MODEL_DOWNLOAD (not subprocessor)
+            r_dl = self._write_files(
+                Path(td) / "dl",
+                {
+                    "src/whisper.ts": 'const url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml.bin";\n',
+                    "PRIVACY.md": "No external AI processors are listed yet.\n" * 3,
+                },
+            )
+            rep_dl = run_crosscheck(r_dl)
+            self.assertEqual({x["vendor"]: x for x in rep_dl["results"]}["huggingface"]["verdict"], "MODEL_DOWNLOAD")
+            self.assertFalse(rep_dl["has_blocking_gaps"])
+
+    def test_torch_load_unsafe_flag_not_double_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self._write_files(Path(td) / "t", {"m.py": "import torch\ntorch.load('a.pt', weights_only=False)\n"})
+            ev = collect_evidence(r)
+            ai01 = next(c for c in ev["controls"] if c["control_id"] == "AI-01")
+            self.assertEqual(ai01["status"], "FAIL")
+            self.assertEqual(len(ai01["citations"]), 1)
+            self.assertIn("PyTorch >=2.6", ai01["summary"])
+
+
+if __name__ == "__main__":
+    unittest.main()

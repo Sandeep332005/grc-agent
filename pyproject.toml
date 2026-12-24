@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grc-agent"
+version = "0.1.0"
+description = "Zero-dependency, 100% local offline Step 0 GRC pre-audit, ABOM, and Policy-Code-Evidence cross-check toolkit."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "grc-agent contributors" }]
+dependencies = []
+keywords = ["grc", "compliance", "soc2", "iso27001", "dpdp", "gdpr", "ai-governance", "abom", "oscal", "sarif"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+
+[project.scripts]
+grc-agent = "grc_agent.cli:main"
+
+[tool.setuptools]
+packages = ["grc_agent"]
+
+[tool.setuptools.data-files]
+"share/grc-agent/controls" = ["controls/catalog.json"]

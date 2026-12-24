@@ -1,0 +1,785 @@
+"""3-layer Policy <-> Code <-> Evidence cross-checker (auditor-aligned v2).
+
+Frames findings strictly as possible disclosure gaps under:
+- GDPR Art. 13(1)(e) (recipients OR categories of recipients — supports DISCLOSED_BY_CATEGORY)
+- SOC 2 CC9.2 / CC2.3 (primary; P1.1 secondary when Privacy criteria are in scope)
+- ISO/IEC 27001 A.5.19-A.5.22 (supplier security)
+- DPDP Sec. 8 (fiduciary duties) & Sec. 16 (cross-border transfers); Sec. 5 noted as possible notice hook.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+from .abom import generate_abom
+from .scope import git_info, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
+
+EXTRA_SUBPROCESSOR_NAMES = {"subprocessors.md", "sub-processors.md", "subprocessor.md", "vendors.md", "dpa.md"}
+MAX_POLICY_URL_BYTES = 2_000_000
+VALID_PROJECT_TYPES = {"saas", "library", "self_hosted"}
+VALID_WAIVER_KINDS = {"BYOK", "OPT_IN", "SELF_HOSTED", "EXCEPTION"}
+
+# Context-qualified vendor aliases — avoids bare "google"/"amazon" false disclosures.
+VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
+    "openai": ("api.openai.com", "openai", "chatgpt api", "azure openai"),
+    "azure_openai": ("openai.azure.com", "azure openai"),
+    "anthropic": ("api.anthropic.com", "anthropic", "claude api", "claude"),
+    "google_ai": (
+        "generativelanguage.googleapis.com",
+        "aiplatform.googleapis.com",
+        "vertex ai",
+        "vertexai",
+        "gemini api",
+        "google gemini",
+        "google cloud ai",
+        "google generative ai",
+        "palm api",
+    ),
+    "aws_bedrock": ("bedrock-runtime", "amazon bedrock", "aws bedrock", "bedrock"),
+    "cohere": ("api.cohere.ai", "api.cohere.com", "cohere"),
+    "groq": ("api.groq.com", "groq"),
+    "together": ("api.together.xyz", "together ai", "together.ai"),
+    "mistral": ("api.mistral.ai", "mistral ai", "mistral"),
+    "huggingface": ("huggingface.co", "hugging face", "huggingface"),
+    "fireworks": ("api.fireworks.ai", "fireworks ai", "fireworks.ai"),
+    "perplexity": ("api.perplexity.ai", "perplexity ai", "perplexity"),
+    "deepseek": ("api.deepseek.com", "deepseek"),
+    "xai": ("api.x.ai", "xai", "grok api"),
+    "replicate": ("api.replicate.com", "replicate"),
+    "openrouter": ("openrouter.ai", "openrouter"),
+    "portkey": ("api.portkey.ai", "portkey"),
+    "helicone": ("oai.helicone.ai", "api.helicone.ai", "helicone"),
+    "litellm": ("litellm.ai", "litellm"),
+    "cloudflare_ai_gw": ("gateway.ai.cloudflare.com", "cloudflare ai gateway"),
+    "langfuse": ("cloud.langfuse.com", "us.cloud.langfuse.com", "eu.cloud.langfuse.com", "langfuse"),
+    "langsmith": ("api.smith.langchain.com", "langsmith"),
+    "braintrust": ("api.braintrust.dev", "braintrust"),
+    "sentry": ("ingest.sentry.io", "sentry.io", "sentry"),
+    "posthog": ("us.i.posthog.com", "eu.i.posthog.com", "app.posthog.com", "posthog.com", "posthog"),
+    "segment": ("api.segment.io", "segment.io", "twilio segment"),
+    "mixpanel": ("api.mixpanel.com", "mixpanel"),
+    "amplitude": ("api.amplitude.com", "amplitude"),
+    "datadog": ("http-intake.logs.datadoghq.com", "datadoghq.com", "datadog"),
+}
+
+# Map AI SDK names -> canonical vendor (used for medium-confidence fallback when base_url is env-driven)
+SDK_TO_VENDOR: dict[str, str] = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "google.genai": "google_ai",
+    "google.generativeai": "google_ai",
+}
+
+# Category-level disclosure patterns (GDPR Art. 13(1)(e) permits "categories of recipients").
+# Intentionally excludes bare "subprocessors" so a `# Subprocessors` heading never rubber-stamps arbitrary vendors.
+CATEGORY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "ai_api": re.compile(r"(?i)\b(third[\s-]party\s+(?:ai|llm|model)\s+providers?|external\s+(?:ai|llm)\s+(?:providers?|services?)|ai\s+model\s+providers?|foundation\s+model\s+providers?|cloud\s+ai\s+providers?)\b"),
+    "ai_proxy": re.compile(r"(?i)\b(ai\s+gateways?|llm\s+proxies|model\s+routing\s+providers?|third[\s-]party\s+ai\s+providers?)\b"),
+    "telemetry": re.compile(r"(?i)\b(analytics\s+providers?|error\s+(?:monitoring|tracking)\s+(?:providers?|services?)|observability\s+providers?|telemetry\s+providers?)\b"),
+}
+
+REGULATORY_REFS = {
+    "gdpr": "Art.13(1)(e) (recipients/categories), Art.28(2)/(4) (sub-processor notice/objection), Ch.V (cross-border)",
+    "soc2": "CC9.2, CC2.3 (privacy in scope: P6.1, P6.4, P1.1)",
+    "iso27001": "A.5.19-A.5.22 (supplier security)",
+    "dpdp": "Sec.8, Sec.11(1)(b), Sec.16 (main duties start May 2027; notice hook: Sec.5)",
+}
+
+PRE_NEGATION_RE = re.compile(
+    r"""(?i)\b(do not|don't|does not|doesn't|never|no longer|no|none|not|cannot|won't|will not|prohibited|forbidden|disabled|excluded|deprecated)\b(?:\s+[\w'-]+){0,6}\s*(?:is|are|sent|use|send|share|transmit|route|forward|store|call|allow|permit|with|to)?\s*$"""
+)
+POST_NEGATION_RE = re.compile(
+    r"""(?i)^\s*(?:is|are|was|were)?\s*(?:not used|prohibited|forbidden|disabled|deprecated|excluded|never used)\b"""
+)
+# Qualified negations ("never send data to OpenAI for training" / "without your consent")
+# do NOT mean the vendor is unused — avoid false NEGATED_CONTRADICTION blocks.
+QUALIFIED_NEGATION_RE = re.compile(
+    r"""(?i)\b(for\s+(?:model\s+)?training|to\s+train|for\s+ads?|for\s+advertising|without\s+(?:your\s+)?(?:explicit\s+)?consent|unless\s+you\s+(?:opt[\s-]in|enable|consent|configure))\b"""
+)
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag.lower() in {"p", "div", "li", "br", "tr", "h1", "h2", "h3", "h4"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self.parts.append(data)
+
+
+def _strip_html(raw: str) -> str:
+    parser = _TextExtractor()
+    parser.feed(raw)
+    return "".join(parser.parts)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def host_to_vendor(host: str) -> str:
+    h = host.lower()
+    if "openai.azure.com" in h:
+        return "azure_openai"
+    if "bedrock-runtime." in h:
+        return "aws_bedrock"
+    if "aiplatform.googleapis.com" in h:
+        return "google_ai"
+    if "sentry.io" in h:
+        return "sentry"
+    for vendor, aliases in VENDOR_ALIASES.items():
+        if h in aliases or any(h == a.strip() for a in aliases):
+            return vendor
+    return h
+
+
+def _clause_boundaries(text: str, start: int, end: int) -> tuple[str, str]:
+    line_start = text.rfind("\n", 0, start) + 1
+    nl_after = text.find("\n", end)
+    line_end = nl_after if nl_after != -1 else len(text)
+    left = text[max(line_start, start - 90):start]
+    for sep in re.finditer(r"[.!?;]\s+", left):
+        left = left[sep.end():]
+    right = text[end:min(line_end, end + 35)]
+    return left, right
+
+
+def _find_vendor_mentions(policy_text: str, vendor: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    aliases = VENDOR_ALIASES.get(vendor, (vendor,))
+    lines = policy_text.splitlines()
+    aff: list[dict[str, Any]] = []
+    neg: list[dict[str, Any]] = []
+    seen_lines: set[tuple[str, int]] = set()
+    low = policy_text.lower()
+
+    for alias in aliases:
+        a = alias.lower().strip()
+        if not a:
+            continue
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])")
+        for m in pat.finditer(low):
+            ln = policy_text.count("\n", 0, m.start()) + 1
+            left, right = _clause_boundaries(policy_text, m.start(), m.end())
+            is_neg = bool(PRE_NEGATION_RE.search(left) or POST_NEGATION_RE.search(right))
+            if is_neg and QUALIFIED_NEGATION_RE.search(right):
+                # Qualified negation implies conditional/non-training usage rather than total ban.
+                is_neg = False
+            tag = "neg" if is_neg else "aff"
+            if (tag, ln) in seen_lines:
+                continue
+            seen_lines.add((tag, ln))
+            line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
+            rec = {"alias": a, "line": ln, "line_sha256": _sha256_text(line_txt)}
+            if is_neg:
+                neg.append(rec)
+            else:
+                aff.append(rec)
+    return aff, neg
+
+
+def _find_category_disclosure(policy_sources: list[dict[str, Any]], categories: set[str]) -> dict[str, Any] | None:
+    for ps in policy_sources:
+        txt = ps["text"]
+        lines = txt.splitlines()
+        for cat in sorted(categories):
+            pat = CATEGORY_PATTERNS.get(cat)
+            if not pat:
+                continue
+            m = pat.search(txt)
+            if not m:
+                continue
+            ln = txt.count("\n", 0, m.start()) + 1
+            left, _ = _clause_boundaries(txt, m.start(), m.end())
+            if PRE_NEGATION_RE.search(left):
+                continue
+            line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
+            return {
+                "policy": ps["label"],
+                "policy_commit": ps.get("commit", "external"),
+                "line": ln,
+                "sha256": ps["sha256"],
+                "line_sha256": _sha256_text(line_txt),
+                "alias": f"category:{m.group(0).lower()}",
+            }
+    return None
+
+
+def _load_config(repo: Path, config_path: Path | None) -> dict[str, Any]:
+    cp = config_path or ((repo / ".crosscheck.json") if (repo / ".crosscheck.json").is_file() else None)
+    if cp is None:
+        return {}
+    if not cp.is_file():
+        raise FileNotFoundError(f"Config file not found: {cp}")
+    return json.loads(cp.read_text(encoding="utf-8"))
+
+
+def _load_policy_sources(
+    repo: Path,
+    repo_commit: str,
+    extra_policies: list[Path] | None = None,
+    policy_urls: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+
+    for rel, full in iter_repo_files(repo, None):
+        name_l = full.name.lower()
+        parts_l = {part.lower() for part in Path(rel).parts[:-1]}
+        is_sub = name_l in EXTRA_SUBPROCESSOR_NAMES and not (parts_l & {".agents", ".claude", "skills", "tests", "examples"})
+        if is_canonical_policy_doc(rel, "privacy") or is_canonical_policy_doc(rel, "security") or is_sub:
+            txt = safe_read_text(full)
+            if txt:
+                kind = "security" if is_canonical_policy_doc(rel, "security") else "privacy"
+                sources.append({
+                    "label": rel,
+                    "origin": "repo",
+                    "commit": repo_commit,
+                    "kind": kind,
+                    "sha256": sha256_file(full),
+                    "text": txt,
+                })
+
+    for p in extra_policies or []:
+        if not p.is_file():
+            raise FileNotFoundError(f"Policy file not found: {p}")
+        raw = p.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        decoded = raw.decode("utf-8", errors="replace")
+        text = _strip_html(decoded) if p.suffix.lower() in {".html", ".htm"} else decoded
+        sources.append({
+            "label": str(p),
+            "origin": "external_file",
+            "commit": "external",
+            "kind": "privacy",
+            "sha256": sha,
+            "text": text,
+        })
+
+    for url in policy_urls or []:
+        if not url.startswith("https://"):
+            raise ValueError(f"Only https:// policy URLs are allowed (got: {url})")
+        req = urllib.request.Request(url, headers={"User-Agent": "grc-agent-crosscheck/0.2"})
+        with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310
+            raw = resp.read(MAX_POLICY_URL_BYTES)
+        sha = hashlib.sha256(raw).hexdigest()
+        decoded = raw.decode("utf-8", errors="replace")
+        ctype = resp.headers.get("Content-Type", "").lower() if hasattr(resp, "headers") else ""
+        text = _strip_html(decoded) if ("html" in ctype or "<html" in decoded[:500].lower()) else decoded
+        sources.append({
+            "label": url,
+            "origin": "external_url",
+            "commit": "external",
+            "kind": "privacy",
+            "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "sha256": sha,
+            "text": text,
+        })
+    return sources
+
+
+def _parse_iso_date(raw: str) -> dt.date | None:
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+    except ValueError:
+        try:
+            return dt.date.fromisoformat(s[:10])
+        except ValueError:
+            return None
+
+
+def _evaluate_waivers(
+    waivers_doc: dict[str, Any] | None,
+    today: dt.date,
+    hmac_secret: str | None = None,
+    require_sig: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    if not waivers_doc:
+        return grouped
+    for w in waivers_doc.get("waivers", []):
+        if not isinstance(w, dict):
+            continue
+        target = str(w.get("vendor") or w.get("host") or "").strip().lower()
+        scope = str(w.get("scope", "all")).strip().lower()
+        kind = str(w.get("kind", "")).strip().upper()
+        justification = str(w.get("justification") or w.get("reason") or "").strip()
+        approver = str(w.get("approver", "")).strip()
+        exp_raw = str(w.get("expires_at", "")).strip()
+        exp_date = _parse_iso_date(exp_raw)
+        sig = str(w.get("hmac_sha256", "")).strip().lower()
+
+        status = "VALID"
+        reason = "Valid time-bound waiver."
+        days_remaining: int | None = None
+
+        if not target or kind not in VALID_WAIVER_KINDS or not justification or not approver or exp_date is None:
+            status = "INVALID_WAIVER"
+            reason = "Waiver missing required field (vendor/host, kind, justification/reason, approver, ISO expires_at)."
+        elif exp_date < today:
+            status = "EXPIRED_WAIVER"
+            reason = f"Waiver expired on {exp_date.isoformat()}."
+        else:
+            days_remaining = (exp_date - today).days
+            if require_sig or (hmac_secret and sig):
+                if not hmac_secret or not sig:
+                    status = "INVALID_WAIVER_SIG"
+                    reason = "Missing HMAC signature or GRC_WAIVER_SECRET."
+                else:
+                    payload = json.dumps(
+                        {k: v for k, v in w.items() if k != "hmac_sha256"},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    expected = hmac.new(hmac_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(expected, sig):
+                        status = "INVALID_WAIVER_SIG"
+                        reason = "Waiver hmac_sha256 signature verification failed."
+
+        key = host_to_vendor(target) if "." in target else target
+        grouped.setdefault(key, []).append({
+            "target": target,
+            "scope": scope,
+            "kind": kind,
+            "justification": justification,
+            "approver": approver,
+            "expires_at": exp_raw,
+            "allow_negated_override": bool(w.get("allow_negated_override", False)),
+            "days_remaining": days_remaining,
+            "status": status,
+            "reason": reason,
+        })
+    return grouped
+
+
+def _check_prose_contradictions(
+    policy_sources: list[dict[str, Any]],
+    evidence: dict[str, Any] | None,
+    has_runtime_external_ai: bool,
+) -> list[dict[str, Any]]:
+    if not policy_sources:
+        return []
+    ev_by_id = {c["control_id"]: c for c in (evidence or {}).get("controls", [])}
+    out: list[dict[str, Any]] = []
+
+    checks = [
+        (
+            "automated_scanning",
+            re.compile(r"(?i)\b(automated\s+security\s+scan(?:ning|s)?|continuous\s+sast|ci\s+security\s+checks?)\b"),
+            lambda: ev_by_id.get("SOC-03", {}).get("status") in {"FAIL", "PARTIAL"},
+            lambda: f"Possible prose-vs-CI gap: policy mentions automated scanning, while `SOC-03` is `{ev_by_id.get('SOC-03', {}).get('status')}`.",
+        ),
+        (
+            "least_privilege",
+            re.compile(r"(?i)\b(least[\s-]privilege(?:\s+access|\s+permissions)?)\b"),
+            lambda: ev_by_id.get("IAM-01", {}).get("status") in {"FAIL", "PARTIAL"} or ev_by_id.get("AI-03", {}).get("status") == "FAIL",
+            lambda: f"Possible prose-vs-CI gap: policy mentions least-privilege, while `IAM-01`=`{ev_by_id.get('IAM-01', {}).get('status')}` / `AI-03`=`{ev_by_id.get('AI-03', {}).get('status')}`.",
+        ),
+        (
+            "no_third_party_ai",
+            re.compile(r"(?i)\b(no\s+third[\s-]party\s+ai|do\s+not\s+use\s+third[\s-]party\s+ai|never\s+send\s+data\s+to\s+external\s+ai)\b"),
+            lambda: has_runtime_external_ai,
+            lambda: "Possible contradiction for human review: policy denies third-party/external AI, yet runtime code references external AI/proxy hosts.",
+        ),
+    ]
+
+    for src in policy_sources:
+        txt = src["text"]
+        lines = txt.splitlines()
+        for check_id, pat, triggered, msg_fn in checks:
+            m = pat.search(txt)
+            if not m or not triggered():
+                continue
+            ln = txt.count("\n", 0, m.start()) + 1
+            line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
+            out.append({
+                "check_id": check_id,
+                "status": "PARTIAL",
+                "policy_file": src["label"],
+                "policy_commit": src.get("commit", "external"),
+                "policy_line": ln,
+                "policy_sha256": src["sha256"],
+                "policy_line_sha256": _sha256_text(line_txt),
+                "matched_phrase": m.group(0),
+                "message": msg_fn(),
+            })
+    return out
+
+
+def run_crosscheck(
+    repo: Path,
+    evidence: dict[str, Any] | None = None,
+    abom: dict[str, Any] | None = None,
+    extra_policies: list[Path] | None = None,
+    policy_urls: list[str] | None = None,
+    waivers_path: Path | None = None,
+    config_path: Path | None = None,
+    project_type: str | None = None,
+    first_party_vendors: list[str] | None = None,
+    byok_providers: list[str] | None = None,
+    baseline: dict[str, Any] | None = None,
+    require_waiver_sig: bool = False,
+    require_named: bool = False,
+    hmac_secret: str | None = None,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    repo = repo.resolve()
+    if not repo.is_dir():
+        raise FileNotFoundError(f"Repository path not found: {repo}")
+
+    cfg = _load_config(repo, config_path)
+    proj_type = str(project_type or cfg.get("project_type") or "saas").strip().lower()
+    if proj_type not in VALID_PROJECT_TYPES:
+        raise ValueError(f"Invalid project_type '{proj_type}' (expected one of: {sorted(VALID_PROJECT_TYPES)})")
+
+    first_party = {v.strip().lower() for v in (cfg.get("first_party_vendors", []) + (first_party_vendors or []))}
+    byok = {v.strip().lower() for v in (cfg.get("byok_providers", []) + (byok_providers or []))}
+    cfg_policies = [Path(p) if Path(p).is_absolute() else (repo / p) for p in cfg.get("policy_files", [])]
+    all_extra_policies = cfg_policies + list(extra_policies or [])
+    all_policy_urls = list(cfg.get("policy_urls", [])) + list(policy_urls or [])
+
+    git = git_info(repo)
+    tool_git = git_info(Path(__file__).resolve().parent.parent)
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    ref_today = today or now_utc.date()
+    abom_data = abom or generate_abom(repo)
+    policy_sources = _load_policy_sources(repo, git["commit"], extra_policies=all_extra_policies, policy_urls=all_policy_urls)
+    privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
+
+    wp = waivers_path
+    if wp is None:
+        cfg_w = cfg.get("waivers_file")
+        if cfg_w:
+            cand = Path(cfg_w) if Path(cfg_w).is_absolute() else (repo / cfg_w)
+            wp = cand if cand.is_file() else None
+        elif (repo / "grc-waivers.json").is_file():
+            wp = repo / "grc-waivers.json"
+
+    waivers_doc = json.loads(wp.read_text(encoding="utf-8")) if wp is not None else None
+    secret = hmac_secret if hmac_secret is not None else os.environ.get("GRC_WAIVER_SECRET")
+    waiver_map = _evaluate_waivers(waivers_doc, ref_today, hmac_secret=secret, require_sig=require_waiver_sig)
+
+    baseline_blocking = {
+        r["vendor"]
+        for r in (baseline or {}).get("results", [])
+        if r.get("verdict") in {"UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "NEGATED_CONTRADICTION"}
+    }
+
+    vendors_in_code: dict[str, dict[str, Any]] = {}
+    for occ in abom_data.get("host_occurrences", []):
+        vendor = host_to_vendor(occ["host"])
+        entry = vendors_in_code.setdefault(
+            vendor,
+            {"hosts": set(), "categories": set(), "regions": set(), "confidence": "high", "runtime": [], "other": [], "non_runtime": []},
+        )
+        entry["hosts"].add(occ["host"])
+        entry["categories"].add(occ["category"])
+        if occ.get("region"):
+            entry["regions"].add(occ["region"])
+        if occ["scope"] == "runtime":
+            entry["runtime"].append(occ)
+        elif occ["scope"] in {"ci_automation", "unknown"}:
+            entry["other"].append(occ)
+        else:
+            entry["non_runtime"].append(occ)
+
+    # Medium-confidence fallback: AI SDKs present without any literal host match (env-configured base_url)
+    for sdk, refs in abom_data.get("ai_sdks", {}).items():
+        vendor = SDK_TO_VENDOR.get(sdk)
+        if not vendor or vendor in vendors_in_code:
+            continue
+        first_ref = refs[0]
+        scope_tag = first_ref.get("scope", "runtime")
+        entry = vendors_in_code.setdefault(
+            vendor,
+            {"hosts": set(), "categories": {"ai_api"}, "regions": set(), "confidence": "medium", "runtime": [], "other": [], "non_runtime": []},
+        )
+        occ = {
+            "host": f"sdk:{sdk} (env/default endpoint)",
+            "category": "ai_api",
+            "file": first_ref["file"],
+            "line": 1,
+            "sha256": first_ref.get("sha256", ""),
+            "line_sha256": "",
+            "scope": scope_tag,
+            "confidence": "medium",
+            "region": None,
+        }
+        if scope_tag == "runtime":
+            entry["runtime"].append(occ)
+        elif scope_tag in {"ci_automation", "unknown"}:
+            entry["other"].append(occ)
+        else:
+            entry["non_runtime"].append(occ)
+
+    vendor_results: list[dict[str, Any]] = []
+    counts = {
+        "DISCLOSED": 0,
+        "DISCLOSED_BY_CATEGORY": 0,
+        "MODEL_DOWNLOAD": 0,
+        "FIRST_PARTY": 0,
+        "BYOK_USER_CHOICE": 0,
+        "WAIVED": 0,
+        "WAIVED_NEGATED": 0,
+        "PREEXISTING_BASELINE": 0,
+        "INFO_SELF_HOSTED_OR_LIB": 0,
+        "NEGATED_CONTRADICTION": 0,
+        "UNDISCLOSED_RUNTIME": 0,
+        "UNDISCLOSED_NON_RUNTIME": 0,
+        "NO_POLICY_DOC": 0,
+        "STALE_OR_OFFREPO": 0,
+    }
+
+    has_runtime_external_ai = False
+    for vendor in sorted(vendors_in_code):
+        info = vendors_in_code[vendor]
+        has_runtime = len(info["runtime"]) > 0
+        is_fp_or_byok = vendor in first_party or vendor in byok
+        if has_runtime and not is_fp_or_byok and ({"ai_api", "ai_proxy"} & info["categories"]):
+            has_runtime_external_ai = True
+        sample_cites = (info["runtime"] + info["other"] + info["non_runtime"])[:4]
+
+        aff_hits: list[dict[str, Any]] = []
+        neg_hits: list[dict[str, Any]] = []
+        for ps in privacy_sources:
+            aff, neg = _find_vendor_mentions(ps["text"], vendor)
+            for a in aff:
+                aff_hits.append({
+                    "policy": ps["label"], "policy_commit": ps.get("commit", "external"),
+                    "line": a["line"], "sha256": ps["sha256"], "line_sha256": a["line_sha256"], "alias": a["alias"],
+                })
+            for n in neg:
+                neg_hits.append({
+                    "policy": ps["label"], "policy_commit": ps.get("commit", "external"),
+                    "line": n["line"], "sha256": ps["sha256"], "line_sha256": n["line_sha256"], "alias": n["alias"],
+                })
+
+        cat_hit = _find_category_disclosure(privacy_sources, info["categories"]) if (privacy_sources and not aff_hits) else None
+        waivers_for_v = waiver_map.get(vendor, [])
+        valid_waiver = next(
+            (w for w in waivers_for_v if w["status"] == "VALID" and (w["scope"] in {"all", "runtime" if has_runtime else "non_runtime"})),
+            None,
+        )
+        bad_waiver = next((w for w in waivers_for_v if w["status"] != "VALID"), None)
+
+        if vendor in first_party:
+            verdict = "FIRST_PARTY"
+            note = "Configured as first-party vendor (INFO; not a third-party subprocessor)."
+        elif vendor in byok:
+            verdict = "BYOK_USER_CHOICE"
+            note = "Configured as BYOK user-selected provider (INFO; user controls key & vendor relationship)."
+        elif info["categories"] == {"model_download"}:
+            verdict = "MODEL_DOWNLOAD"
+            note = "Model weights/artifact download URL (does not imply user data or prompts are uploaded; verify license & provenance)."
+        elif neg_hits and has_runtime and not aff_hits:
+            neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
+            if neg_waiver is not None:
+                verdict = "WAIVED_NEGATED"
+                note = f"Reviewed exception overriding regex negation match (approved by {neg_waiver['approver']}, expires {neg_waiver['expires_at']}): {neg_waiver['justification']}"
+            else:
+                verdict = "NEGATED_CONTRADICTION"
+                note = "Possible contradiction: policy wording appears to negate this vendor, yet runtime code references it (review or add expiring allow_negated_override waiver)."
+        elif aff_hits:
+            verdict = "DISCLOSED"
+            note = "Vendor/service mentioned in policy text (verify legal scope, retention, and regional terms)."
+        elif cat_hit is not None:
+            verdict = "DISCLOSED_BY_CATEGORY"
+            note = "Category-level disclosure matched (may satisfy GDPR Art.13(1)(e) phrasing; does not satisfy named-list contracts — use --require-named if needed)."
+        elif valid_waiver is not None:
+            verdict = "WAIVED"
+            note = f"Time-bound {valid_waiver['kind']} waiver approved by {valid_waiver['approver']} (expires {valid_waiver['expires_at']})."
+        elif proj_type in {"library", "self_hosted"} and not privacy_sources:
+            verdict = "INFO_SELF_HOSTED_OR_LIB"
+            note = f"project_type={proj_type}: deployer controls data & subprocessor disclosures (INFO only)."
+        elif not privacy_sources:
+            verdict = "NO_POLICY_DOC"
+            note = "Possible disclosure gap under GDPR Art.28(2)/(4) & Art.13(1)(e), SOC 2 CC9.2/CC2.3 (privacy: P6.1/P6.4/P1.1), ISO 27001 A.5.19-A.5.22, DPDP Sec.8/11(1)(b)/16 (May 2027): no canonical privacy/subprocessor policy found."
+        elif has_runtime:
+            verdict = "UNDISCLOSED_RUNTIME"
+            note = "Possible disclosure gap under GDPR Art.28(2)/(4) & Art.13(1)(e), SOC 2 CC9.2/CC2.3 (privacy: P6.1/P6.4/P1.1), ISO 27001 A.5.19-A.5.22, DPDP Sec.8/11(1)(b)/16 (May 2027): runtime reference not disclosed by name or category."
+        else:
+            verdict = "UNDISCLOSED_NON_RUNTIME"
+            note = "Only non-runtime, CI, or ambiguous-scope files reference host; confirm whether shipped in production."
+
+        if verdict in {"UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "NEGATED_CONTRADICTION"} and vendor in baseline_blocking:
+            verdict = "PREEXISTING_BASELINE"
+            note = f"Pre-existing in baseline snapshot (suppressed by --baseline): {note}"
+
+        if bad_waiver is not None and verdict in {"UNDISCLOSED_RUNTIME", "UNDISCLOSED_NON_RUNTIME", "NO_POLICY_DOC", "NEGATED_CONTRADICTION"}:
+            note += f" [Waiver rejected: {bad_waiver['status']} — {bad_waiver['reason']}]"
+
+        if info["regions"]:
+            note += f" Detected endpoint region(s): {', '.join(sorted(info['regions']))} (review DPDP Sec.16 / GDPR Ch.V)."
+
+        counts[verdict] += 1
+        vendor_results.append({
+            "vendor": vendor,
+            "hosts": sorted(info["hosts"]),
+            "categories": sorted(info["categories"]),
+            "regions": sorted(info["regions"]),
+            "confidence": info["confidence"],
+            "runtime_hits": len(info["runtime"]),
+            "other_hits": len(info["other"]),
+            "non_runtime_hits": len(info["non_runtime"]),
+            "verdict": verdict,
+            "note": note,
+            "code_citations": [
+                {
+                    "git_commit": git["commit"],
+                    "file": c["file"],
+                    "line": c["line"],
+                    "sha256": c["sha256"],
+                    "line_sha256": c.get("line_sha256", ""),
+                    "scope": c["scope"],
+                    "host": c["host"],
+                    "confidence": c.get("confidence", info["confidence"]),
+                    "region": c.get("region"),
+                }
+                for c in sample_cites
+            ],
+            "policy_citations": (aff_hits or neg_hits or ([cat_hit] if cat_hit else []))[:3],
+            "waiver": valid_waiver or bad_waiver,
+        })
+
+    for vendor in sorted(VENDOR_ALIASES):
+        if vendor in vendors_in_code:
+            continue
+        for ps in privacy_sources:
+            aff, _ = _find_vendor_mentions(ps["text"], vendor)
+            if aff:
+                counts["STALE_OR_OFFREPO"] += 1
+                vendor_results.append({
+                    "vendor": vendor,
+                    "hosts": [],
+                    "categories": ["policy_only"],
+                    "regions": [],
+                    "confidence": "high",
+                    "runtime_hits": 0,
+                    "other_hits": 0,
+                    "non_runtime_hits": 0,
+                    "verdict": "STALE_OR_OFFREPO",
+                    "note": "Disclosed in policy but not detected in repo code (may be off-repo SaaS or stale).",
+                    "code_citations": [],
+                    "policy_citations": [{
+                        "policy": ps["label"], "policy_commit": ps.get("commit", "external"),
+                        "line": aff[0]["line"], "sha256": ps["sha256"],
+                        "line_sha256": aff[0]["line_sha256"], "alias": aff[0]["alias"],
+                    }],
+                    "waiver": None,
+                })
+                break
+
+    contradictions = _check_prose_contradictions(policy_sources, evidence, has_runtime_external_ai)
+    has_blocking = (
+        counts["NEGATED_CONTRADICTION"]
+        + counts["UNDISCLOSED_RUNTIME"]
+        + counts["NO_POLICY_DOC"]
+        + (counts["DISCLOSED_BY_CATEGORY"] if require_named else 0)
+    ) > 0
+
+    return {
+        "schema": "grc-agent.crosscheck/v2",
+        "generated_at": now_utc.isoformat(timespec="seconds"),
+        "tool_commit": tool_git["commit"],
+        "repo_name": repo.name,
+        "project_type": proj_type,
+        "git_commit": git["commit"],
+        "git_branch": git["branch"],
+        "require_named": require_named,
+        "regulatory_refs": REGULATORY_REFS,
+        "first_party_vendors": sorted(first_party),
+        "byok_providers": sorted(byok),
+        "local_inference_count": len(abom_data.get("local_inference", [])),
+        "policies_loaded": [
+            {k: s[k] for k in ("label", "origin", "commit", "kind", "sha256", "fetched_at") if k in s}
+            for s in policy_sources
+        ],
+        "waivers_file": str(wp) if wp is not None else None,
+        "baseline_applied": baseline is not None,
+        "summary": counts,
+        "prose_contradictions": contradictions,
+        "has_blocking_gaps": has_blocking,
+        "results": vendor_results,
+    }
+
+
+def render_crosscheck_markdown(report: dict[str, Any]) -> str:
+    s = report.get("summary", {})
+    lines = [
+        f"# Policy ↔ Code ↔ Evidence Cross-Check — {report.get('repo_name', 'repository')}",
+        "",
+        "> **Scope & Honest Boundary:** Flags **possible disclosure gaps** only — never formal legal compliance verdicts. "
+        "Calling a host does **not** prove personal data is sent; regional endpoints matter for cross-border review "
+        "(DPDP Sec.16 / GDPR Ch.V); zero-retention and no-training terms are contractual and cannot be proven from code.",
+        "",
+        f"- **Project type:** `{report.get('project_type', 'saas')}` | **Target commit:** `{report.get('git_commit', 'non-git')}` (`{report.get('git_branch', 'unknown')}`) | **Tool commit:** `{report.get('tool_commit', 'non-git')}`",
+        f"- **Generated (UTC):** `{report.get('generated_at', '')}`",
+        f"- **Blocking gaps present:** `{report.get('has_blocking_gaps', False)}` | **Require named:** `{report.get('require_named', False)}` | **Baseline active:** `{report.get('baseline_applied', False)}`",
+        f"- **Policies loaded:** {len(report.get('policies_loaded', []))} | **Waivers:** `{report.get('waivers_file') or 'none'}` | **Local inference refs:** `{report.get('local_inference_count', 0)}`",
+        f"- **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)",
+        f"- **Summary:** Disclosed `{s.get('DISCLOSED', 0)}` · By-category `{s.get('DISCLOSED_BY_CATEGORY', 0)}` · Model-DL `{s.get('MODEL_DOWNLOAD', 0)}` · "
+        f"First-party `{s.get('FIRST_PARTY', 0)}` · BYOK `{s.get('BYOK_USER_CHOICE', 0)}` · Waived `{s.get('WAIVED', 0)}` · Waived-neg `{s.get('WAIVED_NEGATED', 0)}` · "
+        f"Baseline `{s.get('PREEXISTING_BASELINE', 0)}` · Self-hosted/Lib `{s.get('INFO_SELF_HOSTED_OR_LIB', 0)}` · "
+        f"Negated `{s.get('NEGATED_CONTRADICTION', 0)}` · Undisclosed RT `{s.get('UNDISCLOSED_RUNTIME', 0)}` · "
+        f"Non-RT `{s.get('UNDISCLOSED_NON_RUNTIME', 0)}` · No policy `{s.get('NO_POLICY_DOC', 0)}` · Policy-only `{s.get('STALE_OR_OFFREPO', 0)}`",
+        "",
+        "## Vendor & Sink Disclosure Matrix",
+        "",
+        "| Vendor | Verdict | Conf | RT / Oth / Non-RT | Code Evidence (file:line, file/line hash) | Policy Evidence | Note |",
+        "| :--- | :--- | :---: | :---: | :--- | :--- | :--- |",
+    ]
+    for r in report.get("results", []):
+        cc = "<br>".join(
+            f"`{c['file']}:{c['line']}` (f:`{c['sha256'][:8]}` l:`{c.get('line_sha256', '')[:8]}`)"
+            for c in r.get("code_citations", [])[:2]
+        ) or "—"
+        pc = "<br>".join(
+            f"`{p['policy']}:{p['line']}` (`{p['sha256'][:8]}`)"
+            for p in r.get("policy_citations", [])[:2]
+        ) or "—"
+        lines.append(
+            f"| `{r['vendor']}` | `{r['verdict']}` | `{r.get('confidence', 'high')}` | "
+            f"{r['runtime_hits']}/{r.get('other_hits', 0)}/{r['non_runtime_hits']} | "
+            f"{cc} | {pc} | {str(r['note']).replace('|', '\\|')} |"
+        )
+    if not report.get("results"):
+        lines.append("| — | — | — | 0/0/0 | — | — | No external AI/proxy/telemetry hosts matched. |")
+
+    contras = report.get("prose_contradictions", [])
+    if contras:
+        lines.extend([
+            "",
+            "## Prose Claim Contradictions (Human Review)",
+            "",
+            "| Check | Policy Citation | Matched Phrase | Warning |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for c in contras:
+            lines.append(
+                f"| `{c['check_id']}` | `{c['policy_file']}:{c['policy_line']}` (`{c['policy_sha256'][:8]}`) | "
+                f"`{c['matched_phrase']}` | {str(c['message']).replace('|', '\\|')} |"
+            )
+    lines.append("")
+    return "\n".join(lines)

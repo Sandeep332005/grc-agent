@@ -1,0 +1,26 @@
+name: grc-pre-audit
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pre-audit:
+    runs-on: ubuntu-latest
+    steps:
+      # NOTE: Pin actions/checkout to a verified 40-char commit SHA before production use.
+      - uses: actions/checkout@v4
+
+      - name: Run grc-agent unit tests (zero dependencies)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run Step 0 self-audit and library crosscheck (offline, zero egress)
+        run: |
+          python3 -m grc_agent audit . --out ./grc-audit-out
+          # Static detector regexes in abom.py/crosscheck.py reference provider hostnames as literal match patterns.
+          python3 -m grc_agent crosscheck . --config .crosscheck.json --md-out ./grc-audit-out/crosscheck.md --sarif-out ./grc-audit-out/grc-agent.sarif
+          cat ./grc-audit-out/trust-brief.md

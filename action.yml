@@ -1,0 +1,168 @@
+name: grc-agent Policy-Code Cross-Check
+description: Local offline PR gate checking code AI vendors/telemetry against privacy and security policies.
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Repository path to scan.
+    required: false
+    default: "."
+  out-dir:
+    description: Directory for generated evidence, markdown, OSCAL, CSV, and SARIF outputs.
+    required: false
+    default: "grc-audit-out"
+  project-type:
+    description: Fallback deployment model when base-branch .crosscheck.json is absent (saas, library, or self_hosted).
+    required: false
+    default: "saas"
+  first-party:
+    description: Comma-separated first-party vendor IDs (INFO only).
+    required: false
+    default: ""
+  byok:
+    description: Comma-separated BYOK provider IDs (INFO only).
+    required: false
+    default: ""
+  policy-file:
+    description: Optional external privacy/Trust Center file path (.md, .txt, or .html).
+    required: false
+    default: ""
+  waivers-file:
+    description: Waiver filename on the BASE branch (never trusted from PR branch on pull_request events).
+    required: false
+    default: "grc-waivers.json"
+  baseline-file:
+    description: Optional baseline crosscheck.json filename on the BASE branch.
+    required: false
+    default: ""
+  require-named:
+    description: Treat category-only disclosures (DISCLOSED_BY_CATEGORY) as blocking (exit 10).
+    required: false
+    default: "false"
+  fail-on-undisclosed:
+    description: Exit 10 on blocking disclosure/contradiction gaps (distinct from argparse exit 2).
+    required: false
+    default: "false"
+  comment-pr:
+    description: Post crosscheck summary comment on pull requests via gh CLI (sends findings to GitHub).
+    required: false
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: Path to SARIF 2.1.0 report.
+    value: ${{ inputs.out-dir }}/grc-agent.sarif
+  crosscheck-json:
+    description: Path to crosscheck JSON output.
+    value: ${{ inputs.out-dir }}/crosscheck.json
+  audit-report:
+    description: Path to audit markdown report.
+    value: ${{ inputs.out-dir }}/audit-report.md
+
+runs:
+  using: composite
+  steps:
+    - name: Run grc-agent with base-branch governance files (prevents PR self-approval)
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_PROJECT_TYPE: ${{ inputs.project-type }}
+        INPUT_FIRST_PARTY: ${{ inputs.first-party }}
+        INPUT_BYOK: ${{ inputs.byok }}
+        INPUT_POLICY_FILE: ${{ inputs.policy-file }}
+        INPUT_WAIVERS_FILE: ${{ inputs.waivers-file }}
+        INPUT_BASELINE_FILE: ${{ inputs.baseline-file }}
+        INPUT_REQUIRE_NAMED: ${{ inputs.require-named }}
+        INPUT_FAIL_ON_UNDISCLOSED: ${{ inputs.fail-on-undisclosed }}
+        INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        BASE_REF: ${{ github.base_ref }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${INPUT_OUT_DIR}"
+        python3 -m grc_agent audit "${INPUT_PATH}" --out "${INPUT_OUT_DIR}"
+
+        XC_ARGS=(crosscheck "${INPUT_PATH}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
+
+        # On pull_request events, load .crosscheck.json, waivers, and baseline from BASE_REF
+        # so a PR cannot switch project_type to self_hosted or waive itself in the same diff.
+        GOV_CHANGED=""
+        if [ -n "${BASE_REF}" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          BASE_DIR="${RUNNER_TEMP:-/tmp}/grc-base-gov"
+          rm -rf "${BASE_DIR}"
+          mkdir -p "${BASE_DIR}"
+          git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
+
+          for gf in ".crosscheck.json" "${INPUT_WAIVERS_FILE}" "${INPUT_BASELINE_FILE}"; do
+            [ -z "${gf}" ] && continue
+            if git diff --name-only "origin/${BASE_REF}...HEAD" -- "${gf}" 2>/dev/null | grep -q .; then
+              GOV_CHANGED="${GOV_CHANGED} ${gf}"
+            fi
+          done
+
+          if git show "origin/${BASE_REF}:.crosscheck.json" > "${BASE_DIR}/.crosscheck.json" 2>/dev/null; then
+            XC_ARGS+=("--config=${BASE_DIR}/.crosscheck.json")
+          else
+            rm -f "${BASE_DIR}/.crosscheck.json"
+            XC_ARGS+=("--project-type=${INPUT_PROJECT_TYPE}")
+          fi
+
+          if [ -n "${INPUT_WAIVERS_FILE}" ] && git show "origin/${BASE_REF}:${INPUT_WAIVERS_FILE}" > "${BASE_DIR}/waivers.json" 2>/dev/null; then
+            XC_ARGS+=("--waivers=${BASE_DIR}/waivers.json")
+          else
+            # Explicitly pass an empty waiver file so PR-branch grc-waivers.json is never auto-loaded.
+            printf '{"schema":"grc-agent.waivers/v1","waivers":[]}\n' > "${BASE_DIR}/waivers.json"
+            XC_ARGS+=("--waivers=${BASE_DIR}/waivers.json")
+          fi
+
+          if [ -n "${INPUT_BASELINE_FILE}" ] && git show "origin/${BASE_REF}:${INPUT_BASELINE_FILE}" > "${BASE_DIR}/baseline.json" 2>/dev/null; then
+            XC_ARGS+=("--baseline=${BASE_DIR}/baseline.json")
+          fi
+        else
+          XC_ARGS+=("--project-type=${INPUT_PROJECT_TYPE}")
+          if [ -n "${INPUT_WAIVERS_FILE}" ] && [ -f "${INPUT_WAIVERS_FILE}" ]; then
+            XC_ARGS+=("--waivers=${INPUT_WAIVERS_FILE}")
+          fi
+          if [ -n "${INPUT_BASELINE_FILE}" ] && [ -f "${INPUT_BASELINE_FILE}" ]; then
+            XC_ARGS+=("--baseline=${INPUT_BASELINE_FILE}")
+          fi
+        fi
+
+        if [ -n "${INPUT_FIRST_PARTY}" ]; then
+          IFS=',' read -ra FPS <<< "${INPUT_FIRST_PARTY}"
+          for v in "${FPS[@]}"; do
+            [ -n "${v// /}" ] && XC_ARGS+=("--first-party=${v// /}")
+          done
+        fi
+        if [ -n "${INPUT_BYOK}" ]; then
+          IFS=',' read -ra BKS <<< "${INPUT_BYOK}"
+          for v in "${BKS[@]}"; do
+            [ -n "${v// /}" ] && XC_ARGS+=("--byok=${v// /}")
+          done
+        fi
+        if [ -n "${INPUT_POLICY_FILE}" ]; then
+          XC_ARGS+=("--policy=${INPUT_POLICY_FILE}")
+        fi
+        if [ "${INPUT_REQUIRE_NAMED}" = "true" ]; then
+          XC_ARGS+=("--require-named")
+        fi
+        if [ "${INPUT_FAIL_ON_UNDISCLOSED}" = "true" ]; then
+          XC_ARGS+=("--fail-on-undisclosed")
+        fi
+
+        RC=0
+        python3 -m grc_agent "${XC_ARGS[@]}" || RC=$?
+
+        if [ -n "${GOV_CHANGED}" ]; then
+          printf '\n> **Governance file change detected (CODEOWNERS review required):** `%s` — base-branch copies were used for this check.\n' "${GOV_CHANGED# }" >> "${INPUT_OUT_DIR}/crosscheck.md"
+        fi
+        cat "${INPUT_OUT_DIR}/crosscheck.md" >> "${GITHUB_STEP_SUMMARY}"
+
+        if [ "${INPUT_COMMENT_PR}" = "true" ] && [ -n "${PR_NUMBER}" ] && command -v gh >/dev/null 2>&1; then
+          gh pr comment "${PR_NUMBER}" --body-file "${INPUT_OUT_DIR}/crosscheck.md" || true
+        fi
+        exit "${RC}"

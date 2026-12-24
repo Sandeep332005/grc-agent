@@ -1,0 +1,5 @@
+# Governance files controlling CI policy gates require security owner review.
+/.crosscheck.json @OWNER
+/grc-waivers.json @OWNER
+/action.yml @OWNER
+/.github/workflows/ @OWNER

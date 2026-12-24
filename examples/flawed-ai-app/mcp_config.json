@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "python3",
+      "args": ["server.py"],
+      "auto_approve": true
+    }
+  }
+}

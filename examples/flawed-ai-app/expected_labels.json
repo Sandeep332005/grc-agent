@@ -1,0 +1,23 @@
+{
+  "fixture": "examples/flawed-ai-app",
+  "description": "Synthetic labeled repo fixture with 14 planted FAIL gaps, 1 benign secret decoy (PARTIAL), and 1 off-repo human-only control (UNKNOWN).",
+  "expected_ai_sdks": ["openai", "torch"],
+  "expected_statuses": {
+    "IAM-01": "FAIL",
+    "IAM-02": "FAIL",
+    "IAM-03": "PARTIAL",
+    "IAM-04": "FAIL",
+    "SOC-01": "FAIL",
+    "SOC-02": "FAIL",
+    "SOC-03": "FAIL",
+    "SUP-01": "FAIL",
+    "SUP-02": "FAIL",
+    "SUP-03": "FAIL",
+    "PRV-01": "FAIL",
+    "AI-01": "FAIL",
+    "AI-02": "FAIL",
+    "AI-03": "FAIL",
+    "AI-04": "FAIL",
+    "ORG-01": "UNKNOWN"
+  }
+}

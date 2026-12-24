@@ -1,0 +1,20 @@
+# Local secrets & private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Generated audit outputs
+grc-audit-out/
+grc-ledger.jsonl
