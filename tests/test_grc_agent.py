@@ -929,6 +929,7 @@ class TestPolicyCrossCheck(unittest.TestCase):
             "aiplatform.eu.rep.googleapis.com",
             "aiplatform.us.rep.googleapis.com",
             "us-central1-aiplatform.us.rep.googleapis.com",
+            "${region}-aiplatform.googleapis.com",
         ]
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -941,7 +942,10 @@ class TestPolicyCrossCheck(unittest.TestCase):
                     },
                 )
                 ab = generate_abom(r)
-                self.assertIn(h, ab["external_ai_hosts"], h)
+                if "${" not in h:
+                    self.assertIn(h, ab["external_ai_hosts"], h)
+                else:
+                    self.assertEqual(len(ab["external_ai_hosts"]), 1, h)
                 self.assertEqual(ab["unknown_external_hosts"], {}, h)
                 by_v = {x["vendor"]: x for x in run_crosscheck(r, abom=ab)["results"]}
                 self.assertEqual(by_v["google_ai"]["verdict"], "NEGATED_CONTRADICTION", h)

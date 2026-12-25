@@ -33,6 +33,7 @@ VERTEX_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z0-9-]+){0,2}\.
 BEDROCK_HOST_RE = re.compile(r"^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$")
 SENTRY_HOST_RE = re.compile(r"^(?:o\d+\.)?ingest\.(?:[a-z0-9-]+\.)*sentry\.io$")
 ALPHA_TLD_RE = re.compile(r"^[a-z]{2,}$")
+TEMPLATE_VAR_RE = re.compile(r"\$\{[A-Za-z0-9_.:-]{1,64}\}")
 
 # Direct AI provider APIs, gateways/proxies, and observability/telemetry sinks (single source of truth)
 EXACT_VENDOR_HOSTS: dict[str, tuple[str, str]] = {
@@ -116,6 +117,10 @@ def classify_host(host: str) -> tuple[str, str] | None:
         return ("aws_bedrock", "ai_api")
     if SENTRY_HOST_RE.fullmatch(h):
         return ("sentry", "telemetry")
+    if h.endswith(".posthog.com"):
+        return ("posthog", "telemetry")
+    if h.endswith(".datadoghq.com"):
+        return ("datadog", "telemetry")
     return None
 
 
@@ -307,7 +312,8 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             local_inference.append({"marker": lm.group(1).lower(), "file": rel, "line": ln, "sha256": get_hash()})
             all_caps.add("local_inference")
 
-        for m in HOSTNAME_RE.finditer(txt):
+        scan_txt = TEMPLATE_VAR_RE.sub("var", txt) if "${" in txt else txt
+        for m in HOSTNAME_RE.finditer(scan_txt):
             raw_host = m.group(1)
             if len(raw_host) > 253:
                 continue
@@ -318,7 +324,7 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             cls = classify_host(host)
             if cls is not None:
                 _, category = cls
-                ln = _line_of(txt, m.start())
+                ln = _line_of(scan_txt, m.start())
                 line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
                 region = _extract_region(host) or _extract_region(line_txt)
                 line_sha = hashlib.sha256(line_txt.encode("utf-8")).hexdigest()
@@ -358,7 +364,9 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             # Flag unlisted external HTTPS API/endpoint URLs in runtime code as unknown_host for review
             if not (path_scope == "runtime" and (ext in CODE_EXTS or is_env_like_file(name_l))):
                 continue
-            if txt[max(0, m.start() - 8):m.start()].lower() != "https://":
+            if host.startswith(("var.", "var-")):
+                continue
+            if scan_txt[max(0, m.start() - 8):m.start()].lower() != "https://":
                 continue
             if not ALPHA_TLD_RE.match(host.rsplit(".", 1)[-1]):
                 continue
@@ -366,7 +374,7 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
                 continue
             if host.startswith(("docs.", "developer.", "developers.", "schemas.")) or any(host.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
                 continue
-            ln = _line_of(txt, m.start())
+            ln = _line_of(scan_txt, m.start())
             line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
             if line_txt.lstrip().startswith(("#", "//", "*")):
                 continue
