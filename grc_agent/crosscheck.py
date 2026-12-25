@@ -44,10 +44,12 @@ VALID_WAIVER_KINDS = {"BYOK", "OPT_IN", "SELF_HOSTED", "EXCEPTION"}
 VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
     "openai": ("api.openai.com", "openai", "chatgpt api"),
     "azure_openai": ("openai.azure.com", "azure openai"),
+    "azure_ai_inference": ("services.ai.azure.com", "models.inference.ai.azure.com", "azure ai inference"),
     "anthropic": ("api.anthropic.com", "anthropic", "claude api", "claude"),
     "google_ai": (
         "generativelanguage.googleapis.com",
         "aiplatform.googleapis.com",
+        "vertexai.googleapis.com",
         "vertex ai",
         "vertexai",
         "gemini api",
@@ -67,11 +69,18 @@ VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
     "deepseek": ("api.deepseek.com", "deepseek"),
     "xai": ("api.x.ai", "xai", "grok api"),
     "replicate": ("api.replicate.com", "replicate.com", "replicate ai"),
+    "deepgram": ("api.deepgram.com", "deepgram"),
+    "elevenlabs": ("api.elevenlabs.io", "elevenlabs"),
+    "assemblyai": ("api.assemblyai.com", "assemblyai"),
+    "voyage": ("api.voyageai.com", "voyageai", "voyage ai"),
+    "cerebras": ("api.cerebras.ai", "cerebras"),
+    "nvidia": ("integrate.api.nvidia.com", "build.nvidia.com", "nvidia nim"),
     "openrouter": ("openrouter.ai", "openrouter"),
     "portkey": ("api.portkey.ai", "portkey"),
     "helicone": ("oai.helicone.ai", "api.helicone.ai", "helicone"),
     "litellm": ("litellm.ai", "litellm"),
     "cloudflare_ai_gw": ("gateway.ai.cloudflare.com", "cloudflare ai gateway"),
+    "vercel_ai_gw": ("ai-gateway.vercel.sh", "vercel ai gateway"),
     "langfuse": ("cloud.langfuse.com", "us.cloud.langfuse.com", "eu.cloud.langfuse.com", "langfuse"),
     "langsmith": ("api.smith.langchain.com", "langsmith"),
     "braintrust": ("api.braintrust.dev", "braintrust"),
@@ -85,9 +94,18 @@ VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
 
 SDK_TO_VENDOR: dict[str, str] = {
     "openai": "openai",
+    "langchain_openai": "openai",
     "anthropic": "anthropic",
+    "langchain_anthropic": "anthropic",
     "google.genai": "google_ai",
     "google.generativeai": "google_ai",
+    "vertexai": "google_ai",
+    "google_ai": "google_ai",
+    "langchain_google_vertexai": "google_ai",
+    "aws_bedrock": "aws_bedrock",
+    "langchain_aws": "aws_bedrock",
+    "boto3": "aws_bedrock",
+    "azure_ai_inference": "azure_ai_inference",
     "groq": "groq",
     "cohere": "cohere",
     "mistralai": "mistral",
@@ -98,7 +116,17 @@ SDK_TO_VENDOR: dict[str, str] = {
     "litellm": "litellm",
     "portkey_ai": "portkey",
     "helicone": "helicone",
+    "openrouter": "openrouter",
     "xai": "xai",
+    "deepgram": "deepgram",
+    "elevenlabs": "elevenlabs",
+    "assemblyai": "assemblyai",
+    "voyageai": "voyage",
+    "cerebras": "cerebras",
+    "nvidia": "nvidia",
+    "sentry_sdk": "sentry",
+    "posthog": "posthog",
+    "langfuse": "langfuse",
 }
 
 # Category-level disclosure patterns (excludes bare "subprocessors" so headings never pass arbitrary vendors).
@@ -210,12 +238,16 @@ def host_to_vendor(host: str) -> str:
     h = host.lower()
     if "openai.azure.com" in h:
         return "azure_openai"
+    if "services.ai.azure.com" in h or "models.inference.ai.azure.com" in h:
+        return "azure_ai_inference"
     if "bedrock-runtime." in h:
         return "aws_bedrock"
-    if "aiplatform.googleapis.com" in h:
+    if "aiplatform.googleapis.com" in h or "vertexai.googleapis.com" in h:
         return "google_ai"
     if "sentry.io" in h:
         return "sentry"
+    if "posthog.com" in h:
+        return "posthog"
     for vendor, aliases in VENDOR_ALIASES.items():
         if h in aliases or any(h == a.strip() for a in aliases):
             return vendor
@@ -322,10 +354,11 @@ def _load_policy_sources(
     repo_commit: str,
     extra_policies: list[Path] | None = None,
     policy_urls: list[str] | None = None,
+    exclude_dirs: set[Path] | None = None,
 ) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
 
-    for rel, full in iter_repo_files(repo, None):
+    for rel, full in iter_repo_files(repo, None, exclude_dirs=exclude_dirs):
         name_l = full.name.lower()
         parts_l = {part.lower() for part in Path(rel).parts[:-1]}
         is_sub = name_l in EXTRA_SUBPROCESSOR_NAMES and not (parts_l & {".agents", ".claude", "skills", "tests", "examples"})
@@ -531,6 +564,7 @@ def run_crosscheck(
     baseline: dict[str, Any] | None = None,
     require_waiver_sig: bool = False,
     require_named: bool = False,
+    exclude_dirs: set[Path] | None = None,
     hmac_secret: str | None = None,
     today: dt.date | None = None,
 ) -> dict[str, Any]:
@@ -553,8 +587,14 @@ def run_crosscheck(
     tool_git = git_info(Path(__file__).resolve().parent.parent)
     now_utc = dt.datetime.now(dt.timezone.utc)
     ref_today = today or now_utc.date()
-    abom_data = abom or generate_abom(repo)
-    policy_sources = _load_policy_sources(repo, git["commit"], extra_policies=all_extra_policies, policy_urls=all_policy_urls)
+    abom_data = abom or generate_abom(repo, exclude_dirs=exclude_dirs)
+    policy_sources = _load_policy_sources(
+        repo,
+        git["commit"],
+        extra_policies=all_extra_policies,
+        policy_urls=all_policy_urls,
+        exclude_dirs=exclude_dirs,
+    )
     privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
 
     wp = waivers_path
@@ -588,14 +628,14 @@ def run_crosscheck(
         entry["categories"].add(occ["category"])
         if occ.get("region"):
             entry["regions"].add(occ["region"])
-        if occ["scope"] == "runtime":
+        if occ["scope"] in {"runtime", "unknown"}:
             entry["runtime"].append(occ)
-        elif occ["scope"] in {"ci_automation", "unknown"}:
+        elif occ["scope"] == "ci_automation":
             entry["other"].append(occ)
         else:
             entry["non_runtime"].append(occ)
 
-    # Medium-confidence fallback: check ALL SDK refs (preferring runtime) even if a test-only host exists.
+    # Medium-confidence fallback: check ALL SDK refs (preferring runtime/unknown) even if a test-only host exists.
     for sdk, refs in abom_data.get("ai_sdks", {}).items():
         vendor = SDK_TO_VENDOR.get(sdk)
         if not vendor or not refs:
@@ -603,7 +643,7 @@ def run_crosscheck(
         existing = vendors_in_code.get(vendor)
         if existing and existing["runtime"]:
             continue
-        rt_ref = next((r for r in refs if r.get("scope", "runtime") == "runtime"), None)
+        rt_ref = next((r for r in refs if r.get("scope", "runtime") in {"runtime", "unknown"}), None)
         chosen = rt_ref or refs[0]
         scope_tag = chosen.get("scope", "runtime")
         entry = vendors_in_code.setdefault(
@@ -611,7 +651,6 @@ def run_crosscheck(
             {"hosts": set(), "categories": set(), "regions": set(), "confidence": "medium", "runtime": [], "other": [], "non_runtime": []},
         )
         if existing and rt_ref is None:
-            # Test-only literal host already recorded and no runtime SDK import exists.
             continue
         entry["categories"].add("ai_api")
         if existing is None:
@@ -627,9 +666,9 @@ def run_crosscheck(
             "confidence": "medium",
             "region": None,
         }
-        if scope_tag == "runtime":
+        if scope_tag in {"runtime", "unknown"}:
             entry["runtime"].append(occ)
-        elif scope_tag in {"ci_automation", "unknown"}:
+        elif scope_tag == "ci_automation":
             entry["other"].append(occ)
         else:
             entry["non_runtime"].append(occ)
@@ -639,6 +678,7 @@ def run_crosscheck(
         "DISCLOSED": 0,
         "DISCLOSED_BY_CATEGORY": 0,
         "MODEL_DOWNLOAD": 0,
+        "UNKNOWN_HOST": 0,
         "FIRST_PARTY": 0,
         "BYOK_USER_CHOICE": 0,
         "WAIVED": 0,
@@ -692,6 +732,13 @@ def run_crosscheck(
         elif info["categories"] == {"model_download"}:
             verdict = "MODEL_DOWNLOAD"
             note = "Model weights/artifact download URL (does not imply user data or prompts are uploaded; verify license & provenance)."
+        elif info["categories"] == {"unknown_host"}:
+            if aff_hits:
+                verdict = "DISCLOSED"
+                note = "External host referenced in code appears in policy text."
+            else:
+                verdict = "UNKNOWN_HOST"
+                note = "Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service)."
         elif neg_hits and has_runtime and not aff_hits:
             neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
             if neg_waiver is not None:
@@ -824,6 +871,7 @@ def run_crosscheck(
         "first_party_vendors": sorted(first_party),
         "byok_providers": sorted(byok),
         "local_inference_count": len(abom_data.get("local_inference", [])),
+        "skipped_large_files": abom_data.get("skipped_large_files", []),
         "policies_loaded": [
             {k: s[k] for k in ("label", "origin", "commit", "kind", "sha256", "fetched_at") if k in s}
             for s in policy_sources
@@ -849,9 +897,9 @@ def render_crosscheck_markdown(report: dict[str, Any]) -> str:
         f"- **Project type:** `{report.get('project_type', 'saas')}` | **Target commit:** `{report.get('git_commit', 'non-git')}` (`{report.get('git_branch', 'unknown')}`) | **Tool commit:** `{report.get('tool_commit', 'non-git')}`",
         f"- **Generated (UTC):** `{report.get('generated_at', '')}`",
         f"- **Blocking gaps present:** `{report.get('has_blocking_gaps', False)}` | **Require named:** `{report.get('require_named', False)}` | **Baseline active:** `{report.get('baseline_applied', False)}`",
-        f"- **Policies loaded:** {len(report.get('policies_loaded', []))} | **Waivers:** `{report.get('waivers_file') or 'none'}` | **Local inference refs:** `{report.get('local_inference_count', 0)}`",
+        f"- **Policies loaded:** {len(report.get('policies_loaded', []))} | **Waivers:** `{report.get('waivers_file') or 'none'}` | **Local inference refs:** `{report.get('local_inference_count', 0)}` | **Unscanned >1.5MB:** `{len(report.get('skipped_large_files', []))}`",
         f"- **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)",
-        f"- **Summary:** Disclosed `{s.get('DISCLOSED', 0)}` · By-category `{s.get('DISCLOSED_BY_CATEGORY', 0)}` · Model-DL `{s.get('MODEL_DOWNLOAD', 0)}` · "
+        f"- **Summary:** Disclosed `{s.get('DISCLOSED', 0)}` · By-category `{s.get('DISCLOSED_BY_CATEGORY', 0)}` · Model-DL `{s.get('MODEL_DOWNLOAD', 0)}` · Unknown host `{s.get('UNKNOWN_HOST', 0)}` · "
         f"First-party `{s.get('FIRST_PARTY', 0)}` · BYOK `{s.get('BYOK_USER_CHOICE', 0)}` · Waived `{s.get('WAIVED', 0)}` · Waived-neg `{s.get('WAIVED_NEGATED', 0)}` · "
         f"Baseline `{s.get('PREEXISTING_BASELINE', 0)}` · Self-hosted/Lib `{s.get('INFO_SELF_HOSTED_OR_LIB', 0)}` · "
         f"Needs review `{s.get('NEEDS_REVIEW', 0)}` · Negated `{s.get('NEGATED_CONTRADICTION', 0)}` · Undisclosed RT `{s.get('UNDISCLOSED_RUNTIME', 0)}` · "
@@ -879,6 +927,12 @@ def render_crosscheck_markdown(report: dict[str, Any]) -> str:
         )
     if not report.get("results"):
         lines.append("| — | — | — | 0/0/0 | — | — | No external AI/proxy/telemetry hosts matched. |")
+
+    skipped = report.get("skipped_large_files", [])
+    if skipped:
+        lines.extend(["", "## Unscanned Large Files (>1.5 MB)", ""])
+        for sf in skipped[:50]:
+            lines.append(f"- `{sf}`")
 
     contras = report.get("prose_contradictions", [])
     if contras:

@@ -90,7 +90,7 @@ runs:
         mkdir -p "${INPUT_OUT_DIR}"
         python3 -m grc_agent audit "${INPUT_PATH}" --out "${INPUT_OUT_DIR}"
 
-        XC_ARGS=(crosscheck "${INPUT_PATH}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
+        XC_ARGS=(crosscheck "${INPUT_PATH}" "--exclude-dir=${INPUT_OUT_DIR}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
 
         GOV_CHANGED=""
         BASE_DIR=""

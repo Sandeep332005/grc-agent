@@ -70,6 +70,7 @@ def render_audit_markdown(
         f"- **Commit / Branch:** `{git.get('commit', 'non-git')}` (`{git.get('branch', 'unknown')}`)",
         f"- **Generated (UTC):** `{evidence.get('generated_at', '')}`",
         f"- **Scan time:** `{evidence.get('elapsed_ms', 0)} ms` across `{scope.get('total_files_scanned', 0)}` file(s)",
+        f"- **Unscanned >1.5MB:** `{len(scope.get('skipped_large_files', []))}`",
         f"- **Catalog version:** `{evidence.get('catalog_version', '')}`",
         "",
         "## Summary",

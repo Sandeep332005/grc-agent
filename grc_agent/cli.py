@@ -101,16 +101,25 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
-    out_dir = Path(args.out)
+    out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    ex_dirs = {out_dir}
     ev = collect_evidence(
         repo,
         catalog_path=Path(args.catalog) if args.catalog else None,
         changed_only=args.changed_only,
+        exclude_dirs=ex_dirs,
     )
     validated = _read_json(Path(args.validated)) if args.validated else None
-    abom = generate_abom(repo)
-    xcheck = run_crosscheck(repo, evidence=ev, abom=abom)
+    abom = generate_abom(repo, exclude_dirs=ex_dirs)
+    xcheck = run_crosscheck(
+        repo,
+        evidence=ev,
+        abom=abom,
+        waivers_path=Path(args.waivers) if args.waivers else None,
+        config_path=Path(args.config) if args.config else None,
+        exclude_dirs=ex_dirs,
+    )
 
     _write_json(out_dir / "evidence.json", ev)
     _write_text(out_dir / "audit-report.md", render_audit_markdown(ev, validated=validated))
@@ -216,8 +225,9 @@ def cmd_ledger_append(args: argparse.Namespace) -> int:
 
 def cmd_crosscheck(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
-    ev = _read_json(Path(args.evidence)) if args.evidence else collect_evidence(repo)
-    abom = _read_json(Path(args.abom)) if args.abom else generate_abom(repo)
+    ex_dirs = {Path(d).resolve() for d in (args.exclude_dir or [])}
+    ev = _read_json(Path(args.evidence)) if args.evidence else collect_evidence(repo, exclude_dirs=ex_dirs)
+    abom = _read_json(Path(args.abom)) if args.abom else generate_abom(repo, exclude_dirs=ex_dirs)
     extra_p = [Path(p) for p in (args.policy or [])]
     baseline = _read_json(Path(args.baseline)) if args.baseline else None
     rep = run_crosscheck(
@@ -234,11 +244,12 @@ def cmd_crosscheck(args: argparse.Namespace) -> int:
         baseline=baseline,
         require_waiver_sig=args.require_waiver_sig,
         require_named=args.require_named,
+        exclude_dirs=ex_dirs,
     )
     if args.output:
         _write_json(Path(args.output), rep)
     if args.sarif_out:
-        _write_json(Path(args.sarif_out), build_sarif(crosscheck=rep, version=__version__))
+        _write_json(Path(args.sarif_out), build_sarif(evidence=ev, crosscheck=rep, version=__version__))
     _write_text(Path(args.md_out) if args.md_out else None, render_crosscheck_markdown(rep))
     if args.fail_on_undisclosed and rep["has_blocking_gaps"]:
         return EXIT_POLICY_BLOCK
@@ -294,6 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("repo")
     ap.add_argument("--out", default="grc-audit-out")
     ap.add_argument("--catalog")
+    ap.add_argument("--config", help="Path to .crosscheck.json for the bundled crosscheck step.")
+    ap.add_argument("--waivers", help="Path to grc-waivers.json for the bundled crosscheck step.")
     ap.add_argument("--changed-only", action="store_true")
     ap.add_argument("--validated")
     ap.add_argument("--fail-on-fail", action="store_true", help="Exit 10 if any control has status FAIL.")
@@ -372,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     xcp.add_argument("--byok", action="append", help="BYOK user-choice provider ID (INFO only); repeatable.")
     xcp.add_argument("--baseline", help="Prior crosscheck.json baseline; fails only on new blocking vendors.")
     xcp.add_argument("--require-named", action="store_true", help="Treat category-only disclosures (DISCLOSED_BY_CATEGORY) as blocking.")
+    xcp.add_argument("--exclude-dir", action="append", help="Directory to exclude from scanning (e.g. custom out-dir); repeatable.")
     xcp.add_argument("--require-waiver-sig", action="store_true", help="Require valid hmac_sha256 using GRC_WAIVER_SECRET.")
     xcp.add_argument("-o", "--output", help="Write JSON report to path.")
     xcp.add_argument("--sarif-out", help="Write SARIF 2.1.0 report for GitHub Code Scanning.")
@@ -387,6 +401,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1

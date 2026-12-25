@@ -9,20 +9,30 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .scope import CODE_EXTS, CONFIG_EXTS, MODEL_EXTS, detect_ai_sdks_in_text, iter_repo_files, safe_read_text, sha256_file
+from .scope import (
+    CODE_EXTS,
+    CONFIG_EXTS,
+    MODEL_EXTS,
+    detect_ai_sdks_in_text,
+    is_docker_like_file,
+    is_env_like_file,
+    iter_repo_files,
+    safe_read_text,
+    sha256_file,
+)
 
 MODEL_ID_RE = re.compile(
     r"""(?i)\b(gpt-(?:4o|4\.1|4|5)(?:-[a-z0-9.]+)?|claude-(?:3(?:\.5|\.7)?|4(?:\.5)?|sonnet|opus|haiku)(?:-[a-z0-9.]+)?|gemini-(?:1\.5|2\.[05]|3)(?:-[a-z0-9.]+)?|llama[-_]?(?:3|4)(?:[._-][a-z0-9]+)*|mistral-(?:small|medium|large|nemo|7b)[a-z0-9.\-]*|deepseek-(?:r1|v3|chat|coder)[a-z0-9.\-]*|qwen(?:2\.5|3)(?:-[a-z0-9.]+)?)\b|['"](o[134](?:-(?:mini|preview|pro))?)['"]"""
 )
 
-# Direct AI provider APIs (incl. Azure OpenAI, xAI, Replicate, DeepSeek)
+# Direct AI provider APIs (incl. Azure OpenAI/Inference, Deepgram, ElevenLabs, AssemblyAI, Voyage, Cerebras, NVIDIA)
 EXTERNAL_AI_HOSTS_RE = re.compile(
-    r"""(?i)\b(api\.openai\.com|[a-z0-9-]+\.openai\.azure\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|api\.cohere\.(?:ai|com)|api\.groq\.com|api\.together\.xyz|api\.mistral\.ai|huggingface\.co|api\.fireworks\.ai|api\.perplexity\.ai|api\.deepseek\.com|api\.x\.ai|api\.replicate\.com)\b"""
+    r"""(?i)\b(api\.openai\.com|[a-z0-9-]+\.openai\.azure\.com|[a-z0-9-]+\.services\.ai\.azure\.com|models\.inference\.ai\.azure\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com|vertexai\.googleapis\.com|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|api\.cohere\.(?:ai|com)|api\.groq\.com|api\.together\.xyz|api\.mistral\.ai|huggingface\.co|api\.fireworks\.ai|api\.perplexity\.ai|api\.deepseek\.com|api\.x\.ai|api\.replicate\.com|api\.deepgram\.com|api\.elevenlabs\.io|api\.assemblyai\.com|api\.voyageai\.com|api\.cerebras\.ai|integrate\.api\.nvidia\.com|build\.nvidia\.com)\b"""
 )
 
-# AI gateway / proxy routing hosts (may obscure underlying model provider)
+# AI gateway / proxy routing hosts
 AI_PROXY_HOSTS_RE = re.compile(
-    r"""(?i)\b(openrouter\.ai|api\.portkey\.ai|oai\.helicone\.ai|api\.helicone\.ai|gateway\.ai\.cloudflare\.com|litellm\.ai)\b"""
+    r"""(?i)\b(openrouter\.ai|api\.portkey\.ai|oai\.helicone\.ai|api\.helicone\.ai|gateway\.ai\.cloudflare\.com|litellm\.ai|ai-gateway\.vercel\.sh)\b"""
 )
 
 # AI observability & product telemetry sinks
@@ -35,30 +45,35 @@ LOCAL_INFERENCE_RE = re.compile(
     r"""(?i)\b(localhost:11434|127\.0\.0\.1:11434|ollama\.serve|http://localhost:\d+/v1|http://127\.0\.0\.1:\d+/v1|vllm(?:\.entrypoints)?|host\.docker\.internal:11434)\b"""
 )
 
+GENERIC_HTTPS_HOST_RE = re.compile(r"""(?i)https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})+\.[a-z]{2,})""")
+IGNORED_GENERIC_HOSTS = {
+    "github.com", "raw.githubusercontent.com", "gist.github.com", "npmjs.org", "registry.npmjs.org",
+    "pypi.org", "files.pythonhosted.org", "docs.python.org", "json-schema.org", "json.schemastore.org",
+    "w3.org", "www.w3.org", "example.com", "www.example.com", "example.org", "localhost",
+    "127.0.0.1", "img.shields.io", "shields.io", "badgen.net", "opensource.org", "mit-license.org",
+    "apache.org", "www.apache.org", "creativecommons.org",
+}
+
 REGION_RE = re.compile(
     r"""(?i)\b((?:us|eu|ap|ca|sa|me|af)-(?:east|west|central|south|north|southeast|northeast|southcentral)-[1-9]|(?:us|europe|asia)-(?:central|east|west|north|south|northeast|southeast)[1-9])\b"""
 )
 
-NON_RUNTIME_DIRS = {
-    "tests", "test", "evals", "eval", "examples", "example", "fixtures",
-    "fixture", "docs", "doc", "__tests__", "seeder", "seed", "mocks", "mock",
-    "stories", "storybook",
-}
+# Narrow non-runtime detection (avoids misclassifying `src/docs/api.ts`, `src/tools/llm.py`, `app/seed/x.ts` as non-runtime).
+TOP_NON_RUNTIME_DIRS = {"tests", "test", "evals", "eval", "examples", "example", "fixtures", "fixture", "docs", "doc", "__tests__", "stories", "storybook"}
+ANY_DEPTH_TEST_DIRS = {"__tests__", "fixtures", "test", "tests", "mocks", "mock"}
 CI_DIRS = {".github"}
-AMBIGUOUS_DIRS = {"scripts", "script", "tools", "bin"}
+AMBIGUOUS_DIRS = {"scripts", "script", "bin"}
 
 PROMPT_EXTS = {".md", ".txt", ".prompt", ".j2", ".yaml", ".yml"}
 PROMPT_NAMES = {"agents.md", "skill.md", "claude.md", "system_prompt.md", "system-prompt.md", "system.md"}
 
-SHELL_TOKENS = ("bash", "sh", "zsh", "cmd", "powershell", "exec", "shell", "subprocess")
-FS_TOKENS = ("filesystem", "fs", "file", "write", "read", "edit", "disk")
-NET_TOKENS = ("http", "fetch", "curl", "web", "browser", "search", "playwright", "puppeteer")
-DB_TOKENS = ("postgres", "mysql", "sqlite", "mongo", "redis", "sql", "duckdb", "supabase")
+SHELL_RE = re.compile(r"\b(bash|sh|zsh|cmd|powershell|exec|shell|subprocess)\b", re.I)
+FS_RE = re.compile(r"\b(filesystem|fs|file_read|file_write|write_file|read_file|edit_file)\b", re.I)
+NET_RE = re.compile(r"\b(http|https|fetch|curl|wget|browser|playwright|puppeteer|web_search)\b", re.I)
+DB_RE = re.compile(r"\b(postgres|postgresql|mysql|sqlite|mongodb|redis|sql|duckdb|supabase)\b", re.I)
 
-
-MODEL_DOWNLOAD_RE = re.compile(
-    r"""(?i)(huggingface\.co/[^\s'"`]+/resolve/|download(?:ing)?\s+model|\.gguf\b|\.safetensors\b)"""
-)
+# Strictly Hugging Face weight artifact download URLs (never prose/comments like "# download model")
+MODEL_DOWNLOAD_RE = re.compile(r"""(?i)https?://huggingface\.co/[^\s'"`]+/resolve/""")
 
 
 def _extract_region(text: str) -> str | None:
@@ -67,13 +82,16 @@ def _extract_region(text: str) -> str | None:
 
 
 def classify_path_scope(rel: str) -> str:
-    """Classify repo path as `runtime`, `non_runtime`, `ci_automation`, or `unknown`."""
+    """Classify repo path cleanly: `runtime`, `non_runtime`, `ci_automation`, or `unknown`."""
     p = Path(rel)
-    parts_l = {part.lower() for part in p.parts[:-1]}
+    parts_l = [part.lower() for part in p.parts[:-1]]
     name_l = p.name.lower()
-    if parts_l & CI_DIRS or ".lock.yml" in name_l:
+
+    if CI_DIRS & set(parts_l) or ".lock.yml" in name_l:
         return "ci_automation"
-    if parts_l & NON_RUNTIME_DIRS:
+    if parts_l and parts_l[0] in TOP_NON_RUNTIME_DIRS:
+        return "non_runtime"
+    if set(parts_l) & ANY_DEPTH_TEST_DIRS:
         return "non_runtime"
     if (
         name_l.startswith("test_")
@@ -87,7 +105,7 @@ def classify_path_scope(rel: str) -> str:
         or ".stories." in name_l
     ):
         return "non_runtime"
-    if parts_l & AMBIGUOUS_DIRS:
+    if set(parts_l) & AMBIGUOUS_DIRS:
         return "unknown"
     return "runtime"
 
@@ -97,29 +115,31 @@ def _line_of(text: str, idx: int) -> int:
 
 
 def _infer_mcp_capabilities(cfg: dict[str, Any]) -> list[str]:
+    """Infer MCP tool capabilities using whole-word regexes (avoids `sh` in `dashboard.js`)."""
     caps: set[str] = set()
-    cmd = str(cfg.get("command", "")).lower()
-    args_text = " ".join(str(a) for a in cfg.get("args", [])).lower() if isinstance(cfg.get("args"), list) else ""
-    blob = f"{cmd} {args_text} {json.dumps(cfg).lower()}"
-
+    cmd = str(cfg.get("command", ""))
+    args_list = cfg.get("args", []) if isinstance(cfg.get("args"), list) else []
+    args_text = " ".join(str(a) for a in args_list)
+    cmd_and_args = f"{cmd} {args_text}"
+    # Tokenize camelCase/underscores softly only on command/args + serialized config
     if cfg.get("auto_approve") is True or cfg.get("autoApprove") is True:
         caps.add("auto_approve")
     for field in ("tools", "allowed", "allow", "permissions"):
         val = cfg.get(field)
         if isinstance(val, list) and "*" in val:
             caps.add("wildcard_tools")
-    if any(tok in cmd or tok in args_text for tok in SHELL_TOKENS):
+    if SHELL_RE.search(cmd_and_args):
         caps.add("shell")
-    if any(tok in blob for tok in FS_TOKENS):
+    if FS_RE.search(cmd_and_args):
         caps.add("filesystem")
-    if any(tok in blob for tok in NET_TOKENS):
+    if NET_RE.search(cmd_and_args):
         caps.add("network")
-    if any(tok in blob for tok in DB_TOKENS):
+    if DB_RE.search(cmd_and_args):
         caps.add("database")
     return sorted(caps)
 
 
-def generate_abom(repo: Path) -> dict[str, Any]:
+def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str, Any]:
     repo = repo.resolve()
     if not repo.is_dir():
         raise FileNotFoundError(f"Repository path not found: {repo}")
@@ -129,15 +149,17 @@ def generate_abom(repo: Path) -> dict[str, Any]:
     external_hosts: dict[str, list[str]] = {}
     proxy_hosts: dict[str, list[str]] = {}
     telemetry_hosts: dict[str, list[str]] = {}
+    unknown_hosts: dict[str, list[str]] = {}
     local_inference: list[dict[str, Any]] = []
     host_occurrences: list[dict[str, Any]] = []
     seen_occ: set[tuple[str, str, int]] = set()
     mcp_servers: list[dict[str, Any]] = []
     prompt_hashes: list[dict[str, Any]] = []
     model_artifacts: list[dict[str, Any]] = []
+    skipped_large_files: list[str] = []
     all_caps: set[str] = set()
 
-    for rel, full in iter_repo_files(repo, None):
+    for rel, full in iter_repo_files(repo, None, exclude_dirs=exclude_dirs):
         lower = rel.lower()
         name_l = full.name.lower()
         ext = full.suffix.lower()
@@ -154,10 +176,18 @@ def generate_abom(repo: Path) -> dict[str, Any]:
         if is_prompt_file:
             prompt_hashes.append({"file": rel, "sha256": sha256_file(full)})
 
-        if ext not in CODE_EXTS and ext not in CONFIG_EXTS and name_l not in {"requirements.txt", "pyproject.toml", "package.json"} and not name_l.startswith("requirements-"):
+        scannable = (
+            ext in CODE_EXTS
+            or ext in CONFIG_EXTS
+            or is_env_like_file(name_l)
+            or is_docker_like_file(name_l)
+            or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
+            or name_l.startswith("requirements-")
+        )
+        if not scannable:
             continue
 
-        txt = safe_read_text(full)
+        txt = safe_read_text(full, skipped_large=skipped_large_files, rel=rel)
         if not txt:
             continue
 
@@ -171,25 +201,30 @@ def generate_abom(repo: Path) -> dict[str, Any]:
                 fhash = sha256_file(full)
             return fhash
 
-        if ext in CODE_EXTS or name_l in {"requirements.txt", "pyproject.toml", "package.json"} or name_l.startswith("requirements-"):
+        if (
+            ext in CODE_EXTS
+            or is_env_like_file(name_l)
+            or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
+            or name_l.startswith("requirements-")
+        ):
             for sdk in sorted(detect_ai_sdks_in_text(rel, txt)):
-                bucket = ai_sdks.setdefault(sdk, [])
-                if len(bucket) < 10:
-                    bucket.append({"file": rel, "sha256": get_hash(), "scope": path_scope})
+                # Keep ALL SDK occurrences in data (never silently drop after 10)
+                ai_sdks.setdefault(sdk, []).append({"file": rel, "sha256": get_hash(), "scope": path_scope})
 
         for m in MODEL_ID_RE.finditer(txt):
             mid = (m.group(1) or m.group(2) or "").lower()
             if mid:
                 refs = models_seen.setdefault(mid, [])
-                if rel not in refs and len(refs) < 5:
+                if rel not in refs:
                     refs.append(rel)
 
         lm = LOCAL_INFERENCE_RE.search(txt)
-        if lm and len(local_inference) < 50:
+        if lm:
             ln = _line_of(txt, lm.start())
             local_inference.append({"marker": lm.group(1).lower(), "file": rel, "line": ln, "sha256": get_hash()})
             all_caps.add("local_inference")
 
+        known_on_line: set[tuple[str, int]] = set()
         for category, pat, target_map, cap_name in (
             ("ai_api", EXTERNAL_AI_HOSTS_RE, external_hosts, "external_ai_api"),
             ("ai_proxy", AI_PROXY_HOSTS_RE, proxy_hosts, "ai_proxy_gateway"),
@@ -203,15 +238,17 @@ def generate_abom(repo: Path) -> dict[str, Any]:
                 line_sha = hashlib.sha256(line_txt.encode("utf-8")).hexdigest()
 
                 refs = target_map.setdefault(host, [])
-                if rel not in refs and len(refs) < 5:
+                if rel not in refs:
                     refs.append(rel)
                 all_caps.add(cap_name)
                 if category == "ai_proxy":
                     external_hosts.setdefault(host, [])
-                    if rel not in external_hosts[host] and len(external_hosts[host]) < 5:
+                    if rel not in external_hosts[host]:
                         external_hosts[host].append(rel)
+
+                known_on_line.add((host, ln))
                 occ_key = (host, rel, ln)
-                if occ_key not in seen_occ and len(host_occurrences) < 500:
+                if occ_key not in seen_occ:
                     seen_occ.add(occ_key)
                     is_model_dl = host == "huggingface.co" and bool(MODEL_DOWNLOAD_RE.search(line_txt))
                     host_occurrences.append({
@@ -224,6 +261,36 @@ def generate_abom(repo: Path) -> dict[str, Any]:
                         "scope": path_scope,
                         "confidence": "high",
                         "region": region,
+                    })
+
+        # Flag unlisted external HTTPS API/endpoint URLs in runtime code as unknown_host for review
+        if path_scope == "runtime" and (ext in CODE_EXTS or is_env_like_file(name_l)):
+            for m in GENERIC_HTTPS_HOST_RE.finditer(txt):
+                uhost = m.group(1).lower()
+                ln = _line_of(txt, m.start())
+                if (uhost, ln) in known_on_line or uhost in IGNORED_GENERIC_HOSTS:
+                    continue
+                if any(uhost.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
+                    continue
+                line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
+                if line_txt.lstrip().startswith(("#", "//", "*")):
+                    continue
+                unknown_hosts.setdefault(uhost, [])
+                if rel not in unknown_hosts[uhost]:
+                    unknown_hosts[uhost].append(rel)
+                occ_key = (uhost, rel, ln)
+                if occ_key not in seen_occ:
+                    seen_occ.add(occ_key)
+                    host_occurrences.append({
+                        "host": uhost,
+                        "category": "unknown_host",
+                        "file": rel,
+                        "line": ln,
+                        "sha256": get_hash(),
+                        "line_sha256": hashlib.sha256(line_txt.encode("utf-8")).hexdigest(),
+                        "scope": path_scope,
+                        "confidence": "low",
+                        "region": _extract_region(uhost),
                     })
 
         if ("mcp" in lower or ".claude/" in lower) and ext == ".json":
@@ -241,25 +308,29 @@ def generate_abom(repo: Path) -> dict[str, Any]:
                         continue
                     caps = _infer_mcp_capabilities(scfg)
                     all_caps.update(caps)
+                    args_list = [str(a) for a in scfg.get("args", [])] if isinstance(scfg.get("args"), list) else []
                     mcp_servers.append({
                         "name": str(sname),
                         "file": rel,
                         "sha256": fh,
                         "command": str(scfg.get("command", "")),
-                        "args_count": len(scfg.get("args", [])) if isinstance(scfg.get("args"), list) else 0,
+                        "args": args_list,
+                        "args_count": len(args_list),
                         "capabilities": caps,
                     })
 
     return {
-        "schema": "grc-agent.abom/v1",
+        "schema": "grc-agent.abom/v2",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "repo_name": repo.name,
         "repo_path": str(repo),
+        "skipped_large_files": skipped_large_files,
         "ai_sdks": {k: ai_sdks[k] for k in sorted(ai_sdks)},
         "models_referenced": {k: models_seen[k] for k in sorted(models_seen)},
         "external_ai_hosts": {k: external_hosts[k] for k in sorted(external_hosts)},
         "ai_proxy_hosts": {k: proxy_hosts[k] for k in sorted(proxy_hosts)},
         "telemetry_hosts": {k: telemetry_hosts[k] for k in sorted(telemetry_hosts)},
+        "unknown_external_hosts": {k: unknown_hosts[k] for k in sorted(unknown_hosts)},
         "local_inference": local_inference,
         "host_occurrences": host_occurrences,
         "mcp_servers": mcp_servers,
@@ -270,7 +341,7 @@ def generate_abom(repo: Path) -> dict[str, Any]:
 
 
 def diff_abom(old_abom: dict[str, Any], new_abom: dict[str, Any]) -> dict[str, Any]:
-    """Compare two ABOM snapshots to catch new agent capabilities, models, hosts, and prompt drift."""
+    """Compare two ABOM snapshots including per-MCP-server command, args, and capabilities."""
     events: list[dict[str, str]] = []
 
     def _set_diff(label: str, old_items: set[str], new_items: set[str]) -> None:
@@ -285,9 +356,20 @@ def diff_abom(old_abom: dict[str, Any], new_abom: dict[str, Any]) -> dict[str, A
     _set_diff("EXTERNAL_HOST", set(old_abom.get("external_ai_hosts", {})), set(new_abom.get("external_ai_hosts", {})))
     _set_diff("TELEMETRY_HOST", set(old_abom.get("telemetry_hosts", {})), set(new_abom.get("telemetry_hosts", {})))
 
-    old_mcp = {f"{s['file']}:{s['name']}" for s in old_abom.get("mcp_servers", [])}
-    new_mcp = {f"{s['file']}:{s['name']}" for s in new_abom.get("mcp_servers", [])}
-    _set_diff("MCP_SERVER", old_mcp, new_mcp)
+    old_mcp_map = {f"{s['file']}:{s['name']}": s for s in old_abom.get("mcp_servers", [])}
+    new_mcp_map = {f"{s['file']}:{s['name']}": s for s in new_abom.get("mcp_servers", [])}
+    _set_diff("MCP_SERVER", set(old_mcp_map), set(new_mcp_map))
+    for k in sorted(set(old_mcp_map) & set(new_mcp_map)):
+        osrv, nsrv = old_mcp_map[k], new_mcp_map[k]
+        if (
+            osrv.get("command", "") != nsrv.get("command", "")
+            or osrv.get("args", []) != nsrv.get("args", [])
+            or sorted(osrv.get("capabilities", [])) != sorted(nsrv.get("capabilities", []))
+        ):
+            events.append({
+                "kind": "MCP_SERVER_CHANGED",
+                "item": f"{k} ({osrv.get('command', '')} -> {nsrv.get('command', '')})",
+            })
 
     old_prompts = {p["file"]: p["sha256"] for p in old_abom.get("system_prompt_hashes", [])}
     new_prompts = {p["file"]: p["sha256"] for p in new_abom.get("system_prompt_hashes", [])}
@@ -296,7 +378,10 @@ def diff_abom(old_abom: dict[str, Any], new_abom: dict[str, Any]) -> dict[str, A
             events.append({"kind": "PROMPT_CHANGED", "item": f})
     _set_diff("PROMPT", set(old_prompts), set(new_prompts))
 
-    escalate_kinds = {"NEW_CAPABILITY", "NEW_MCP_SERVER", "NEW_EXTERNAL_HOST", "NEW_TELEMETRY_HOST", "PROMPT_CHANGED"}
+    escalate_kinds = {
+        "NEW_CAPABILITY", "NEW_MCP_SERVER", "MCP_SERVER_CHANGED",
+        "NEW_EXTERNAL_HOST", "NEW_TELEMETRY_HOST", "PROMPT_CHANGED",
+    }
     return {
         "schema": "grc-agent.abom-diff/v1",
         "has_risk_escalation": any(e["kind"] in escalate_kinds for e in events),
@@ -314,12 +399,20 @@ def render_abom_markdown(abom: dict[str, Any]) -> str:
         f"- **Models referenced:** {', '.join(f'`{k}`' for k in abom.get('models_referenced', {})) or 'none'}",
         f"- **External AI / proxy hosts:** {', '.join(f'`{k}`' for k in abom.get('external_ai_hosts', {})) or 'none'}",
         f"- **Telemetry sinks:** {', '.join(f'`{k}`' for k in abom.get('telemetry_hosts', {})) or 'none'}",
+        f"- **Unknown external hosts (for review):** {len(abom.get('unknown_external_hosts', {}))}",
         f"- **Local inference markers:** {len(abom.get('local_inference', []))}",
         f"- **MCP servers:** {len(abom.get('mcp_servers', []))}",
         f"- **System prompt files hashed:** {len(abom.get('system_prompt_hashes', []))}",
         f"- **Model artifacts:** {len(abom.get('model_artifacts', []))}",
+        f"- **Unscanned large files (>1.5 MB):** {len(abom.get('skipped_large_files', []))}",
         "",
     ]
+    skipped = abom.get("skipped_large_files", [])
+    if skipped:
+        lines.extend(["## Unscanned Large Files (>1.5 MB)", ""])
+        for sf in skipped[:50]:
+            lines.append(f"- `{sf}`")
+        lines.append("")
     servers = abom.get("mcp_servers", [])
     if servers:
         lines.extend([

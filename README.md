@@ -78,9 +78,8 @@ These two committed reports are smoke tests showing noise filtering and commit a
 - **[`examples/benchmarks/langfuse/crosscheck.md`](examples/benchmarks/langfuse/crosscheck.md)** (`ee7f4624`, upstream commit; `--project-type=self_hosted --first-party=langfuse`):
   - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns 11 providers into `INFO_SELF_HOSTED_OR_LIB`. The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
   - Demonstrates path-scope split (`aws_bedrock` `0/0/7` test-only, `huggingface` `0/0/1` Storybook, `sentry` `1/8/0` CI lockfiles), `8` local inference refs isolated, and cross-border regions (`eu-central-1`, `eu-west-1`, `us-east-1`, `us-east5`).
-- **[`examples/benchmarks/gemini-cli/crosscheck.md`](examples/benchmarks/gemini-cli/crosscheck.md)** (`1373fae4` on `fork/feat/manual-skill-activation-21165`, **not** upstream `origin/main` `60f8082b`; `--project-type=library --first-party=google_ai`):
-  - `google_ai` tagged **`FIRST_PARTY`** (`4/2/13`, region `us-central1`).
-  - `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) downloads open Whisper model weights rather than uploading user audio or prompts, so it is classified as **`MODEL_DOWNLOAD`** (`INFO`).
+- **[`examples/benchmarks/gemini-cli/crosscheck.md`](examples/benchmarks/gemini-cli/crosscheck.md)** (upstream `origin/main` commit `60f8082b`; `--project-type=library --first-party=google_ai`):
+  - `google_ai` tagged **`FIRST_PARTY`**; `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) is classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.
 
 *(Synthetic fixture [`examples/flawed-ai-app`](examples/flawed-ai-app): `16/16` exact match, `precision=1.000`, `recall=1.000` — **from our own 7-file synthetic fixture only**, not real-world accuracy.)*
 
@@ -107,7 +106,8 @@ These two committed reports are smoke tests showing noise filtering and commit a
 
 ### Honest Boundary
 - **Calling a host ≠ sending personal data.** No taint/dataflow tracing yet.
-- **Regex & skip-dir limits:** dynamic URLs assembled across variables can be missed; `SKIP_DIRS` skips `bundle/`, `coverage/`, `dist/`, `build/`, `node_modules/`.
+- **Catalog coverage limit:** Only listed vendors/SDKs/hosts are matched automatically; unlisted runtime `https://` endpoints are surfaced as **`UNKNOWN_HOST`** for human review. Dynamic URLs assembled across variables can be missed.
+- **Walker & skip-dir limits:** Tracked files inside `build/` or `dist/` **are** scanned; `grc-audit-out/`, custom `--out`/`--exclude-dir` directories, symlinks, `.git/`, `node_modules/`, and `.venv/` are excluded. Unscanned files over `1.5 MB` are listed explicitly in `skipped_large_files`.
 - **Contractual terms** (DPAs, zero-retention, no-training, consent wording) and off-repo controls (`ORG-01`: cloud MFA, live SIEM, backups, HR) cannot be proven from git alone.
 - **PyTorch `torch.load` (`AI-01`):** PyTorch `>=2.6` defaults to `weights_only=True` unless `weights_only=False` or `pickle_module=` is passed.
 - **Self-audit separation:** `examples/flawed-ai-app/` intentionally contains planted `FAIL`s; measure tool hygiene separately from fixture tests.

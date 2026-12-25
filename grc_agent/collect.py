@@ -193,11 +193,16 @@ def _result(ctrl: dict[str, Any], status: str, summary: str, citations: list[dic
     }
 
 
-def collect_evidence(repo: Path, catalog_path: Path | None = None, changed_only: bool = False) -> dict[str, Any]:
+def collect_evidence(
+    repo: Path,
+    catalog_path: Path | None = None,
+    changed_only: bool = False,
+    exclude_dirs: set[Path] | None = None,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     repo = repo.resolve()
     catalog = load_catalog(catalog_path)
-    scope = discover_scope(repo, changed_only=changed_only)
+    scope = discover_scope(repo, changed_only=changed_only, exclude_dirs=exclude_dirs)
     surfaces = scope["surfaces"]
 
     hash_cache: dict[str, str] = {}
@@ -219,7 +224,7 @@ def collect_evidence(repo: Path, catalog_path: Path | None = None, changed_only:
     mcp_bad: list[dict[str, Any]] = []
     eval_hits: list[dict[str, Any]] = []
     gitignore_text = get_text(".gitignore") if (repo / ".gitignore").is_file() else None
-    all_files = list(iter_repo_files(repo, None))
+    all_files = list(iter_repo_files(repo, None, exclude_dirs=exclude_dirs))
 
     for rel in surfaces["secret_candidates"]:
         secret_hits.append(_cite(repo, rel, 1, f"Sensitive filename pattern tracked: {rel}", get_hash(rel)))

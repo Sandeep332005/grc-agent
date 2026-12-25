@@ -919,6 +919,121 @@ class TestPolicyCrossCheck(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 10, proc.stderr)
 
+    def test_audit_sections_1_through_5_detections_and_limits_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # Sec 1: >500 host hits and >10 SDK refs MUST NOT drop later runtime findings
+            many_files = {
+                f"tests/t_{i}.py": "import openai\n" + "\n".join(f'H_{i}_{j} = "https://api.openai.com/v1"' for j in range(45))
+                for i in range(12)  # 12 * 45 = 540 hits in tests/ + 12 SDK refs in tests/
+            }
+            many_files["src/z.py"] = 'import openai\nL = "https://litellm.ai/v1"\n'
+            many_files["PRIVACY.md"] = "We use OpenAI for queries.\n" * 4
+            r_big = self._write_files(base / "big", many_files)
+            ab_big = generate_abom(r_big)
+            self.assertGreater(len(ab_big["host_occurrences"]), 520)
+            self.assertEqual(len(ab_big["ai_sdks"]["openai"]), 13)
+            rep_big = run_crosscheck(r_big, abom=ab_big)
+            self.assertEqual({x["vendor"]: x for x in rep_big["results"]}["litellm"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertTrue(rep_big["has_blocking_gaps"])
+
+            # Sec 2: File types, multi-line/dynamic imports, expanded SDKs & hosts, UNKNOWN_HOST
+            r_cov = self._write_files(
+                base / "cov",
+                {
+                    "src/a.mjs": "import {\n  OpenAI,\n} from '@ai-sdk/openai';\nconst x = await import('@openrouter/ai-sdk-provider');\n",
+                    "src/b.py": "import os, openai\nfrom google import genai\nimport boto3\nb = boto3.client('bedrock-runtime')\nimport sentry_sdk\nimport posthog\nimport langfuse\n",
+                    "src/c.vue": "<script>const u = 'https://api.deepgram.com/v1';</script>\n",
+                    "src/d.tf": 'endpoint = "https://api.cerebras.ai/v1"\n',
+                    ".env.production": "VOICE_URL=https://api.elevenlabs.io/v1\n",
+                    "src/custom.ts": 'const r = "https://custom-processor.acme.invalid/v1";\n',
+                    "requirements.txt": "langchain-openai==0.1.0\nsentry-sdk==2.0.0\n",
+                    "PRIVACY.md": "We list no external services yet.\n",
+                },
+            )
+            ab_cov = generate_abom(r_cov)
+            self.assertIn("openai", ab_cov["ai_sdks"])
+            self.assertIn("openrouter", ab_cov["ai_sdks"])
+            self.assertIn("google.genai", ab_cov["ai_sdks"])
+            self.assertIn("boto3", ab_cov["ai_sdks"])
+            self.assertIn("sentry_sdk", ab_cov["ai_sdks"])
+            self.assertIn("posthog", ab_cov["ai_sdks"])
+            self.assertIn("langfuse", ab_cov["ai_sdks"])
+            self.assertIn("langchain_openai", ab_cov["ai_sdks"])
+            by_cov = {x["vendor"]: x for x in run_crosscheck(r_cov, abom=ab_cov)["results"]}
+            for v in ("openai", "openrouter", "google_ai", "aws_bedrock", "deepgram", "cerebras", "elevenlabs"):
+                self.assertEqual(by_cov[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
+            self.assertEqual(by_cov["custom-processor.acme.invalid"]["verdict"], "UNKNOWN_HOST")
+
+            # Sec 3: audit excludes own grc-audit-out + custom out dir; tracked build/ IS scanned
+            r_self = self._write_files(
+                base / "self_loop",
+                {
+                    "tests/test_only.py": 'U = "https://openrouter.ai/api/v1"\n',
+                    "build/tracked_bundle.js": 'const api = "https://api.groq.com/v1";\n',
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            subprocess.run(["git", "-C", str(r_self), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(r_self), "add", "build/tracked_bundle.js", "tests/test_only.py", "PRIVACY.md"], check=True)
+            custom_out = r_self / "my-custom-out"
+            cli_main(["audit", str(r_self), "--out", str(custom_out)])
+            # Re-run after audit files exist; test-only openrouter MUST NOT become runtime via custom_out/abom.json!
+            rep_re = run_crosscheck(r_self, exclude_dirs={custom_out})
+            by_re = {x["vendor"]: x for x in rep_re["results"]}
+            self.assertEqual(by_re["openrouter"]["verdict"], "UNDISCLOSED_NON_RUNTIME")
+            self.assertEqual(by_re["groq"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+            # Sec 4: Narrow scopes, /resolve/-only download, >1.5MB tracked, MCP whole-word + per-server diff
+            r_s4 = self._write_files(
+                base / "s4",
+                {
+                    "src/tools/llm.py": 'U = "https://api.groq.com/v1"\n',
+                    "src/docs/api.ts": 'U = "https://api.mistral.ai/v1"\n',
+                    "app/seed/x.ts": 'U = "https://api.deepseek.com/v1"\n',
+                    "scripts/job.py": 'U = "https://api.perplexity.ai/v1"\n',  # unknown -> blocking
+                    "src/hf_comment.py": 'U = "https://huggingface.co/api/models"  # download model\n',
+                    "src/huge.py": "# " + ("a" * 1_550_000) + '\nU = "https://api.x.ai/v1"\n',
+                    "mcp.json": json.dumps({
+                        "mcpServers": {
+                            "ui": {"command": "node", "args": ["dashboard.js", "profile"]},
+                            "ops": {"command": "bash", "args": ["-c", "curl https://example.org"]},
+                        }
+                    }),
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            ab_s4 = generate_abom(r_s4)
+            self.assertIn("src/huge.py", ab_s4["skipped_large_files"][0])
+            srvs = {s["name"]: s for s in ab_s4["mcp_servers"]}
+            self.assertEqual(srvs["ui"]["capabilities"], [])  # "dashboard.js profile" must NOT trigger shell/fs!
+            self.assertEqual(srvs["ops"]["capabilities"], ["network", "shell"])
+            by_s4 = {x["vendor"]: x for x in run_crosscheck(r_s4, abom=ab_s4)["results"]}
+            for v in ("groq", "mistral", "deepseek", "perplexity", "huggingface"):
+                self.assertEqual(by_s4[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
+
+            # Mutate ui server -> bash curl while ops already has bash+curl: diff MUST still flag MCP_SERVER_CHANGED
+            (r_s4 / "mcp.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "ui": {"command": "bash", "args": ["-c", "curl https://example.org"]},
+                        "ops": {"command": "bash", "args": ["-c", "curl https://example.org"]},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            d_mcp = diff_abom(ab_s4, generate_abom(r_s4))
+            self.assertTrue(d_mcp["has_risk_escalation"])
+            self.assertIn("MCP_SERVER_CHANGED", {e["kind"] for e in d_mcp["events"]})
+
+            # Sec 5: crosscheck --sarif-out includes control findings too + audit accepts --config/--waivers
+            sarif_p = base / "xc.sarif"
+            cli_main(["crosscheck", str(FIXTURE), "--sarif-out", str(sarif_p)])
+            sarif_rules = {res["ruleId"] for res in json.loads(sarif_p.read_text(encoding="utf-8"))["runs"][0]["results"]}
+            self.assertIn("IAM-01", sarif_rules)
+            self.assertIn("CROSSCHECK-NO_POLICY_DOC", sarif_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

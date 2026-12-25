@@ -24,13 +24,18 @@ SKIP_DIRS = {
     ".next",
     "target",
     ".mypy_cache",
+    "grc-audit-out",
 }
 
-MAX_FILE_BYTES = 1_500_000  # 1.5 MB cap keeps scans fast and avoids huge binary dumps
+MAX_FILE_BYTES = 1_500_000  # 1.5 MB cap; oversized files are tracked explicitly rather than silently ignored
 
-CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".rb", ".php", ".sh"}
+CODE_EXTS = {
+    ".py", ".ipynb", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts",
+    ".tsx", ".jsx", ".vue", ".svelte", ".go", ".rs", ".java",
+    ".kt", ".kts", ".cs", ".rb", ".php", ".sh", ".tf", ".tfvars", ".hcl",
+}
 DOC_EXTS = {".md", ".rst", ".txt"}
-CONFIG_EXTS = {".yml", ".yaml", ".json", ".toml", ".ini", ".cfg"}
+CONFIG_EXTS = {".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".env"}
 MODEL_EXTS = {".pt", ".pth", ".bin", ".safetensors", ".onnx", ".gguf", ".pkl", ".pickle"}
 
 # Directories where markdown/text files are internal skills, fixtures, or tests rather than public policies.
@@ -53,8 +58,19 @@ AI_PKG_NAMES = (
     "anthropic",
     "google.genai",
     "google-genai",
+    "vertexai",
+    "google-cloud-aiplatform",
+    "google.cloud.aiplatform",
     "google.generativeai",
     "google-generativeai",
+    "langchain_openai",
+    "langchain-openai",
+    "langchain_anthropic",
+    "langchain-anthropic",
+    "langchain_google_vertexai",
+    "langchain-google-vertexai",
+    "langchain_aws",
+    "langchain-aws",
     "langchain",
     "langgraph",
     "llamaindex",
@@ -79,53 +95,120 @@ AI_PKG_NAMES = (
     "portkey-ai",
     "helicone",
     "xai",
+    "deepgram",
+    "elevenlabs",
+    "assemblyai",
+    "voyageai",
+    "cerebras",
+    "nvidia",
+    "azure.ai.inference",
+    "azure-ai-inference",
+    "sentry_sdk",
+    "sentry-sdk",
+    "posthog",
+    "langfuse",
+    "boto3",
     "mcp",
 )
 
-# Match actual imports / requires rather than arbitrary prose substrings or marker lists.
 _ALT = "|".join(re.escape(p) for p in sorted(AI_PKG_NAMES, key=len, reverse=True))
-_SCOPED_JS_ALTS = r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@langchain/[a-z0-9_-]+|@mistralai/mistralai|cohere-ai|groq-sdk|together-ai|portkey-ai|replicate|llamaindex|openai|anthropic|langchain|langgraph|onnxruntime|chromadb|pinecone|litellm"
-PY_IMPORT_RE = re.compile(rf"^\s*(?:from\s+({_ALT})(?:[.\s]|$)|import\s+({_ALT})(?:[.\s,]|$))", re.M)
-JS_IMPORT_RE = re.compile(
-    rf"""(?:^\s*import\b[^;\n]*?\bfrom\s*|require\s*\(\s*)['"](?:{_SCOPED_JS_ALTS})(?:/[^'"]*)?['"]""",
+_SCOPED_JS_ALTS = (
+    r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|"
+    r"@google-cloud/vertexai|@langchain/[a-z0-9_-]+|@ai-sdk/[a-z0-9_-]+|"
+    r"@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@vercel/ai|"
+    r"@sentry/[a-z0-9_-]+|@mistralai/mistralai|@deepgram/sdk|@cerebras/cerebras_cloud_sdk|"
+    r"cohere-ai|groq-sdk|together-ai|portkey-ai|posthog-node|posthog-js|langfuse|"
+    r"voyageai|elevenlabs|assemblyai|replicate|llamaindex|openai|anthropic|langchain|langgraph|"
+    r"onnxruntime|chromadb|pinecone|litellm"
+)
+
+# Python: supports `import a, openai`, `from X import ...`, `from google import genai`
+PY_FROM_RE = re.compile(rf"^\s*from\s+({_ALT})(?:[.\s]|$)", re.M)
+PY_FROM_GOOGLE_GENAI_RE = re.compile(r"^\s*from\s+google\s+import\s+(?:[^#\n]*\bgenai\b)", re.M)
+PY_IMPORT_LINE_RE = re.compile(r"^\s*import\s+([^\n#]+)", re.M)
+PY_PKG_TOK_RE = re.compile(rf"\b({_ALT})(?:\.|\s|,|$)")
+
+# JS/TS: supports multi-line `import {\n...\n} from "pkg"`, `await import("pkg")`, `require("pkg")`
+JS_FROM_RE = re.compile(
+    rf"""\bfrom\s+['"]({_SCOPED_JS_ALTS})(?:/[^'"]*)?['"]""",
+    re.S,
+)
+JS_DYN_IMPORT_RE = re.compile(
+    rf"""\b(?:import|require)\s*\(\s*['"]({_SCOPED_JS_ALTS})(?:/[^'"]*)?['"]\s*\)""",
+    re.S,
+)
+# Kotlin / C# / Go / Rust imports
+MULTI_LANG_IMPORT_RE = re.compile(
+    rf"""^\s*(?:use\s+|using\s+|import\s+|"[^"]*?)({_ALT})(?:[:./"'\s;]|$)""",
     re.M,
 )
-JS_PKG_EXTRACT_RE = re.compile(
-    rf"""['"]({_SCOPED_JS_ALTS})(?:/[^'"]*)?['"]"""
-)
-GO_RUST_IMPORT_RE = re.compile(rf"""^\s*(?:use\s+|"[^"]*?)({_ALT})(?:[:/"'\s]|$)""", re.M)
 MANIFEST_DEP_RE = re.compile(
-    rf"""(?im)(?:^\s*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
+    rf"""(?im)(?:^\s*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
 )
+BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent)?\b")
+
+
+def is_env_like_file(name_l: str) -> bool:
+    return name_l == ".env" or name_l.startswith(".env.")
+
+
+def is_docker_like_file(name_l: str) -> bool:
+    return (
+        name_l == "dockerfile"
+        or name_l.startswith("dockerfile.")
+        or name_l.endswith(".dockerfile")
+        or name_l in {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
+    )
 
 
 def _normalize_ai_name(raw: str) -> str:
-    r = raw.lower()
-    if r.startswith("@anthropic-ai/"):
+    r = raw.lower().replace("-", "_")
+    if r.startswith("@anthropic_ai/"):
         return "anthropic"
     if r.startswith("@modelcontextprotocol/"):
         return "mcp"
     if r.startswith("@google/genai"):
         return "google.genai"
-    if r.startswith("@google/generative-ai"):
+    if r.startswith("@google/generative_ai"):
         return "google.generativeai"
-    if r.startswith("@langchain/"):
-        return "langchain"
+    if r.startswith("@google_cloud/vertexai") or r in {"google_cloud_aiplatform", "google.cloud.aiplatform", "vertexai"}:
+        return "vertexai"
+    if r.startswith("@ai_sdk/"):
+        sub = r.split("/", 1)[1]
+        if sub == "amazon_bedrock":
+            return "aws_bedrock"
+        if sub in {"google", "google_vertex"}:
+            return "google_ai"
+        return sub
+    if r.startswith("@openrouter/"):
+        return "openrouter"
+    if r.startswith("@azure_rest/ai_inference") or r == "azure.ai.inference":
+        return "azure_ai_inference"
+    if r.startswith("@sentry/") or r in {"sentry_sdk", "sentry.sdk"}:
+        return "sentry_sdk"
+    if r in {"posthog_node", "posthog_js", "posthog"}:
+        return "posthog"
+    if r.startswith("@langchain/") or r.startswith("langchain_"):
+        return r if r.startswith("langchain_") else f"langchain_{r.split('/', 1)[1]}"
     if r.startswith("@mistralai/") or r == "mistralai":
         return "mistralai"
-    if r in {"cohere-ai", "cohere"}:
+    if r.startswith("@deepgram/") or r == "deepgram":
+        return "deepgram"
+    if r.startswith("@cerebras/") or r == "cerebras":
+        return "cerebras"
+    if r in {"cohere_ai", "cohere"}:
         return "cohere"
-    if r in {"groq-sdk", "groq"}:
+    if r in {"groq_sdk", "groq"}:
         return "groq"
-    if r in {"together-ai", "together"}:
+    if r in {"together_ai", "together"}:
         return "together"
-    if r in {"portkey-ai", "portkey_ai"}:
+    if r == "portkey_ai":
         return "portkey_ai"
-    return (
-        r.replace("google-genai", "google.genai")
-        .replace("google-generativeai", "google.generativeai")
-        .replace("llama-index", "llama_index")
-    )
+    if r == "google_genai":
+        return "google.genai"
+    if r == "google_generativeai":
+        return "google.generativeai"
+    return r
 
 
 def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
@@ -136,9 +219,9 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
 
     if name_l in {"requirements.txt", "pyproject.toml", "package.json"} or name_l.startswith("requirements-"):
         for m in MANIFEST_DEP_RE.finditer(txt):
-            # Ignore pure prose lines in package.json descriptions/keywords/scripts by checking dependency-like lines
             line_start = txt.rfind("\n", 0, m.start()) + 1
-            line = txt[line_start:txt.find("\n", m.start()) if "\n" in txt[m.start():] else len(txt)]
+            nl_after = txt.find("\n", m.start())
+            line = txt[line_start:(nl_after if nl_after != -1 else len(txt))]
             if name_l == "package.json" and ":" not in line:
                 continue
             if name_l == "package.json" and any(k in line.lower() for k in ('"description"', '"keywords"', '"name"', '"homepage"')):
@@ -148,16 +231,24 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             found.add(_normalize_ai_name(m.group(1)))
         return found
 
-    if ext == ".py":
-        for m in PY_IMPORT_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1) or m.group(2)))
-    elif ext in {".js", ".ts", ".tsx", ".jsx"}:
-        for m in JS_IMPORT_RE.finditer(txt):
-            em = JS_PKG_EXTRACT_RE.search(m.group(0))
-            if em:
-                found.add(_normalize_ai_name(em.group(1)))
-    elif ext in {".go", ".rs", ".java"}:
-        for m in GO_RUST_IMPORT_RE.finditer(txt):
+    if ext in {".py", ".ipynb"}:
+        for m in PY_FROM_RE.finditer(txt):
+            found.add(_normalize_ai_name(m.group(1)))
+        if PY_FROM_GOOGLE_GENAI_RE.search(txt):
+            found.add("google.genai")
+        for m in PY_IMPORT_LINE_RE.finditer(txt):
+            for tok in PY_PKG_TOK_RE.finditer(m.group(1)):
+                found.add(_normalize_ai_name(tok.group(1)))
+        if "boto3" in found and not BEDROCK_HINT_RE.search(txt):
+            # Generic boto3 (S3/SQS/DynamoDB) without Bedrock reference is not an AI Bedrock client
+            found.discard("boto3")
+    elif ext in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte"}:
+        for m in JS_FROM_RE.finditer(txt):
+            found.add(_normalize_ai_name(m.group(1)))
+        for m in JS_DYN_IMPORT_RE.finditer(txt):
+            found.add(_normalize_ai_name(m.group(1)))
+    elif ext in {".go", ".rs", ".java", ".kt", ".kts", ".cs"}:
+        for m in MULTI_LANG_IMPORT_RE.finditer(txt):
             found.add(_normalize_ai_name(m.group(1)))
     return found
 
@@ -221,20 +312,83 @@ def git_changed_files(repo: Path) -> set[str] | None:
     return changed
 
 
-def iter_repo_files(repo: Path, only_rel: set[str] | None = None) -> Iterable[tuple[str, Path]]:
+def _tracked_files(repo: Path) -> set[str]:
+    if not (repo / ".git").exists():
+        return set()
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {os.fsdecode(p) for p in r.stdout.split(b"\0") if p} if r.returncode == 0 else set()
+
+
+def _is_under_excluded(rel: str, excluded_prefixes: tuple[str, ...]) -> bool:
+    parts = Path(rel).parts
+    if any(part == "grc-audit-out" for part in parts):
+        return True
+    for pref in excluded_prefixes:
+        if rel == pref or rel.startswith(pref + "/"):
+            return True
+    return False
+
+
+def iter_repo_files(
+    repo: Path,
+    only_rel: set[str] | None = None,
+    exclude_dirs: set[Path] | None = None,
+) -> Iterable[tuple[str, Path]]:
+    """Iterate tracked files (even inside build/dist) + non-skipped untracked workspace files.
+
+    Always excludes `grc-audit-out/`, any caller-specified `exclude_dirs`, and symlinks.
+    """
+    repo = repo.resolve()
+    excluded_prefixes_list: list[str] = []
+    for ex in exclude_dirs or set():
+        try:
+            rel_ex = ex.resolve().relative_to(repo).as_posix()
+            if rel_ex and rel_ex != ".":
+                excluded_prefixes_list.append(rel_ex.rstrip("/"))
+        except ValueError:
+            pass
+    excluded_prefixes = tuple(excluded_prefixes_list)
+
+    seen = _tracked_files(repo)
     for root, dirs, files in os.walk(repo):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for name in sorted(files):
-            full = Path(root) / name
-            rel = full.relative_to(repo).as_posix()
-            if only_rel is not None and rel not in only_rel:
+        cur_root = Path(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            if d in SKIP_DIRS:
                 continue
+            cand = (cur_root / d).resolve()
+            try:
+                rel_d = cand.relative_to(repo).as_posix()
+            except ValueError:
+                continue
+            if _is_under_excluded(rel_d, excluded_prefixes):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for name in files:
+            full = cur_root / name
+            rel = full.relative_to(repo).as_posix()
+            seen.add(rel)
+
+    for rel in sorted(seen):
+        if _is_under_excluded(rel, excluded_prefixes):
+            continue
+        if only_rel is not None and rel not in only_rel:
+            continue
+        full = repo / rel
+        if full.is_file() and not full.is_symlink():
             yield rel, full
 
 
-def safe_read_text(path: Path) -> str | None:
+def safe_read_text(path: Path, skipped_large: list[str] | None = None, rel: str | None = None) -> str | None:
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
+        sz = path.stat().st_size
+        if sz > MAX_FILE_BYTES:
+            if skipped_large is not None:
+                skipped_large.append(f"{rel or path.name} ({sz} bytes)")
             return None
         raw = path.read_bytes()
     except OSError:
@@ -244,7 +398,11 @@ def safe_read_text(path: Path) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def discover_scope(repo: Path, changed_only: bool = False) -> dict:
+def discover_scope(
+    repo: Path,
+    changed_only: bool = False,
+    exclude_dirs: set[Path] | None = None,
+) -> dict:
     repo = repo.resolve()
     if not repo.is_dir():
         raise FileNotFoundError(f"Repository path not found: {repo}")
@@ -261,6 +419,7 @@ def discover_scope(repo: Path, changed_only: bool = False) -> dict:
         "model_artifacts": [],
         "eval_or_tests": [],
     }
+    skipped_large_files: list[str] = []
     languages: set[str] = set()
     ai_sdks_found: set[str] = set()
     total_files = 0
@@ -270,7 +429,7 @@ def discover_scope(repo: Path, changed_only: bool = False) -> dict:
         "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "go.sum", "composer.lock",
     }
 
-    for rel, full in iter_repo_files(repo, only_rel):
+    for rel, full in iter_repo_files(repo, only_rel, exclude_dirs=exclude_dirs):
         total_files += 1
         lower = rel.lower()
         name_l = full.name.lower()
@@ -280,12 +439,7 @@ def discover_scope(repo: Path, changed_only: bool = False) -> dict:
             languages.add(ext.lstrip("."))
         if lower.startswith(".github/workflows/") and ext in {".yml", ".yaml"}:
             surfaces["ci_workflows"].append(rel)
-        if (
-            name_l == "dockerfile"
-            or name_l.startswith("dockerfile.")
-            or name_l.endswith(".dockerfile")
-            or name_l in {"docker-compose.yml", "docker-compose.yaml", "compose.yml"}
-        ):
+        if is_docker_like_file(name_l):
             surfaces["containers"].append(rel)
         if full.name in lock_names:
             surfaces["lockfiles"].append(rel)
@@ -308,8 +462,14 @@ def discover_scope(repo: Path, changed_only: bool = False) -> dict:
         if any(seg in lower for seg in ("test", "eval")):
             surfaces["eval_or_tests"].append(rel)
 
-        if ext in CODE_EXTS or name_l in {"requirements.txt", "pyproject.toml", "package.json"} or name_l.startswith("requirements-"):
-            txt = safe_read_text(full)
+        if (
+            ext in CODE_EXTS
+            or is_env_like_file(name_l)
+            or is_docker_like_file(name_l)
+            or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
+            or name_l.startswith("requirements-")
+        ):
+            txt = safe_read_text(full, skipped_large=skipped_large_files, rel=rel)
             if txt:
                 matched = detect_ai_sdks_in_text(rel, txt)
                 if matched:
@@ -322,6 +482,7 @@ def discover_scope(repo: Path, changed_only: bool = False) -> dict:
         "git": git_info(repo),
         "changed_only": changed_only and only_rel is not None,
         "total_files_scanned": total_files,
+        "skipped_large_files": skipped_large_files,
         "languages": sorted(languages),
         "ai_sdks_detected": sorted(ai_sdks_found),
         "surfaces": surfaces,
