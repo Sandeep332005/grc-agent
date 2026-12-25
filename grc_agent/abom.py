@@ -26,9 +26,9 @@ MODEL_ID_RE = re.compile(
     r"""(?i)\b(gpt-(?:4o|4\.1|4|5)(?:-[a-z0-9.]+)?|claude-(?:3(?:\.5|\.7)?|4(?:\.5)?|sonnet|opus|haiku)(?:-[a-z0-9.]+)?|gemini-(?:1\.5|2\.[05]|3)(?:-[a-z0-9.]+)?|llama[-_]?(?:3|4)(?:[._-][a-z0-9]+)*|mistral-(?:small|medium|large|nemo|7b)[a-z0-9.\-]*|deepseek-(?:r1|v3|chat|coder)[a-z0-9.\-]*|qwen(?:2\.5|3)(?:-[a-z0-9.]+)?)\b|['"](o[134](?:-(?:mini|preview|pro))?)['"]"""
 )
 
-# Unambiguous O(N) hostname extractor (never quadratically backtracks on repeated '-' or '.')
+# Unambiguous O(N) hostname extractor (supports single trailing FQDN dot e.g. api.openai.com.; never backtracks)
 HOSTNAME_RE = re.compile(
-    r"""(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)(?![a-z0-9.-])"""
+    r"""(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+(?:\.)?)(?![a-z0-9.-])"""
 )
 VERTEX_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z0-9-]+){0,2}\.googleapis\.com$")
 BEDROCK_HOST_RE = re.compile(r"^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$")
@@ -81,6 +81,7 @@ EXACT_VENDOR_HOSTS: dict[str, tuple[str, str]] = {
     "us.i.posthog.com": ("posthog", "telemetry"),
     "eu.i.posthog.com": ("posthog", "telemetry"),
     "api.segment.io": ("segment", "telemetry"),
+    "mixpanel.com": ("mixpanel", "telemetry"),
     "api.mixpanel.com": ("mixpanel", "telemetry"),
     "api.amplitude.com": ("amplitude", "telemetry"),
     "datadoghq.com": ("datadog", "telemetry"),
@@ -94,16 +95,24 @@ _CAT_TO_META = {
 }
 
 
+def _normalize_host_token(host: str) -> str:
+    """Lowercase host and strip at most one valid DNS root trailing dot."""
+    h = host.strip().lower()
+    if len(h) >= 2 and h.endswith(".") and not h.endswith(".."):
+        return h[:-1]
+    return h
+
+
 def _is_valid_hostname(h: str) -> bool:
-    if len(h) > 253 or h.endswith("-") or "-." in h:
+    if not h or len(h) > 253 or h.endswith((".", "-")) or "-." in h or ".." in h:
         return False
     return all(1 <= len(lbl) <= 63 and not lbl.endswith("-") for lbl in h.split("."))
 
 
 def classify_host(host: str) -> tuple[str, str] | None:
     """Return `(vendor_id, category)` for a known AI/proxy/telemetry host, else `None`."""
-    h = host.lower().strip()
-    if len(h) > 253 or h.startswith(("docs.", "developer.", "developers.", "schemas.")):
+    h = _normalize_host_token(host)
+    if not _is_valid_hostname(h) or h.startswith(("docs.", "developer.", "developers.", "schemas.")):
         return None
     direct = EXACT_VENDOR_HOSTS.get(h)
     if direct is not None:
@@ -122,6 +131,8 @@ def classify_host(host: str) -> tuple[str, str] | None:
         return ("sentry", "telemetry")
     if h.endswith(".posthog.com"):
         return ("posthog", "telemetry")
+    if h.endswith(".mixpanel.com"):
+        return ("mixpanel", "telemetry")
     if h.endswith(".datadoghq.com"):
         return ("datadog", "telemetry")
     if h.endswith(".cloud.langfuse.com"):
@@ -320,9 +331,9 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
         scan_txt = TEMPLATE_VAR_RE.sub("var", txt) if "${" in txt else txt
         for m in HOSTNAME_RE.finditer(scan_txt):
             raw_host = m.group(1)
-            if len(raw_host) > 253:
+            if len(raw_host) > 254:
                 continue
-            host = raw_host.lower()
+            host = _normalize_host_token(raw_host)
             if not _is_valid_hostname(host):
                 continue
 

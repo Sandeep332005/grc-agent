@@ -119,6 +119,7 @@ _SCOPED_JS_ALTS = (
     r"@google-cloud/vertexai|@langchain/[a-z0-9_-]+|@ai-sdk/[a-z0-9_-]+|"
     r"@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@vercel/ai|"
     r"@sentry/[a-z0-9_-]+|@mistralai/mistralai|@deepgram/sdk|@cerebras/cerebras_cloud_sdk|"
+    r"@helicone/[a-z0-9_-]+|helicone|"
     r"cohere-ai|groq-sdk|together-ai|portkey-ai|posthog-node|posthog-js|langfuse|"
     r"voyageai|elevenlabs|assemblyai|replicate|llamaindex|openai|anthropic|langchain|langgraph|"
     r"onnxruntime|chromadb|pinecone|litellm"
@@ -144,9 +145,12 @@ MULTI_LANG_IMPORT_RE = re.compile(
     rf"""(?im)^[ \t]*(?:use|using|import)[ \t]+(?:[a-z0-9_]+\.)*?({_ALT})(?:[:./"'\s;]|$)|^[ \t]*"[^"\n]*?({_ALT})(?:[:./"'\s;]|$)""",
 )
 MANIFEST_DEP_RE = re.compile(
-    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
+    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|@helicone/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
 )
 BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent(?:-runtime)?)?\b")
+BEDROCK_CLIENT_CALL_RE = re.compile(
+    r"""(?i)\bclient\s*\(\s*(?:service_name\s*=\s*)?['"]bedrock(?:-runtime|-agent(?:-runtime)?)?['"]"""
+)
 
 
 def is_env_like_file(name_l: str) -> bool:
@@ -183,6 +187,8 @@ def _normalize_ai_name(raw: str) -> str:
         return sub
     if r.startswith("@openrouter/"):
         return "openrouter"
+    if r.startswith("@helicone/") or r == "helicone":
+        return "helicone"
     if r.startswith("@azure_rest/ai_inference") or r == "azure.ai.inference":
         return "azure_ai_inference"
     if r.startswith("@sentry/") or r in {"sentry_sdk", "sentry.sdk"}:
@@ -261,6 +267,8 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
         if "boto3" in found and not BEDROCK_HINT_RE.search(py_txt):
             # Generic boto3 (S3/SQS/DynamoDB) without Bedrock reference is not an AI Bedrock client
             found.discard("boto3")
+        elif BEDROCK_CLIENT_CALL_RE.search(py_txt):
+            found.add("boto3")
     elif ext in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte"}:
         for m in JS_FROM_RE.finditer(txt):
             found.add(_normalize_ai_name(m.group(1)))

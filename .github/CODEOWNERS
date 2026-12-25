@@ -1,5 +1,11 @@
-# Governance files controlling CI policy gates require security owner review.
+# Governance, workflow, waiver, baseline, and policy files require code-owner review.
+# Replace @OWNER with your security team or maintainer handle (e.g., @org/security).
+/.github/CODEOWNERS @OWNER
+/.github/workflows/ @OWNER
+/action.yml @OWNER
 /.crosscheck.json @OWNER
 /grc-waivers.json @OWNER
-/action.yml @OWNER
-/.github/workflows/ @OWNER
+/*baseline*.json @OWNER
+/PRIVACY*.md @OWNER
+/SUBPROCESSORS.md @OWNER
+/SECURITY.md @OWNER

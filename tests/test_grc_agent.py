@@ -1037,17 +1037,23 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertTrue(rep["has_blocking_gaps"])
             self.assertEqual([c["check_id"] for c in rep["prose_contradictions"]], ["no_third_party_ai"])
 
-            # Runtime AI proxy SDK alone (e.g. openrouter, portkey_ai, helicone) MUST still trigger "no_third_party_ai"!
-            r_proxy_only = self._write_files(
-                base / "proxy_contradict",
-                {
-                    "src/proxy.py": "import openrouter\n",
-                    "PRIVACY.md": "We do not use third-party AI.\n",
-                },
-            )
-            rep_px = run_crosscheck(r_proxy_only)
-            self.assertEqual({x["vendor"]: x for x in rep_px["results"]}["openrouter"]["verdict"], "UNDISCLOSED_RUNTIME")
-            self.assertEqual([c["check_id"] for c in rep_px["prose_contradictions"]], ["no_third_party_ai"])
+            # Runtime AI proxy SDKs (openrouter, portkey_ai, helicone) MUST still trigger "no_third_party_ai"!
+            for idx, (sdk_file, code, expected_vendor) in enumerate((
+                ("src/proxy_or.py", "import openrouter\n", "openrouter"),
+                ("src/proxy_pk.py", "import portkey_ai\n", "portkey"),
+                ("src/proxy_he.py", "import helicone\n", "helicone"),
+                ("src/proxy_he.ts", "import { h } from '@helicone/helpers';\n", "helicone"),
+            )):
+                r_proxy_only = self._write_files(
+                    base / f"proxy_contradict_{idx}",
+                    {
+                        sdk_file: code,
+                        "PRIVACY.md": "We do not use third-party AI.\n",
+                    },
+                )
+                rep_px = run_crosscheck(r_proxy_only)
+                self.assertEqual({x["vendor"]: x for x in rep_px["results"]}[expected_vendor]["verdict"], "UNDISCLOSED_RUNTIME", sdk_file)
+                self.assertEqual([c["check_id"] for c in rep_px["prose_contradictions"]], ["no_third_party_ai"], sdk_file)
 
             # Telemetry SDKs alone MUST NOT trigger "no_third_party_ai" contradiction
             r_just_sentry = self._write_files(
@@ -1099,17 +1105,65 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertNotIn("boto3", ab_s3["ai_sdks"])
             self.assertEqual(run_crosscheck(r_s3, abom=ab_s3)["results"], [])
 
-            # Case C: source code boto3.client("bedrock-runtime") with NO hostname -> MUST report aws_bedrock!
-            r_br = self._write_files(
-                base / "br",
-                {
-                    "src/br.py": 'import boto3\nbr = boto3.client("bedrock-runtime")\n',
-                    "PRIVACY.md": "Minimal privacy notice.\n",
-                },
+            # Case C: Bedrock variants in source code with NO hostnames MUST report aws_bedrock!
+            bedrock_variants = (
+                'import boto3\nbr = boto3.client("bedrock-runtime")\n',
+                'import boto3\nsession = boto3.Session()\nbr = session.client("bedrock-runtime")\n',
+                'import boto3\nbr = boto3.client(service_name="bedrock-runtime")\n',
+                'import boto3\nagent = boto3.client("bedrock-agent-runtime")\n',
+                'def call(session):\n    return session.client("bedrock-runtime")\n',
+                'def call2(client):\n    return client(service_name="bedrock-runtime")\n',
             )
-            by_br = {x["vendor"]: x for x in run_crosscheck(r_br)["results"]}
-            self.assertEqual(by_br["aws_bedrock"]["verdict"], "UNDISCLOSED_RUNTIME")
-            self.assertEqual(by_br["aws_bedrock"]["hosts"], ["sdk:boto3 (env/default endpoint)"])
+            for idx, snippet in enumerate(bedrock_variants):
+                r_br = self._write_files(
+                    base / f"br_{idx}",
+                    {"src/br.py": snippet, "PRIVACY.md": "Minimal privacy notice.\n"},
+                )
+                by_br = {x["vendor"]: x for x in run_crosscheck(r_br)["results"]}
+                self.assertEqual(by_br["aws_bedrock"]["verdict"], "UNDISCLOSED_RUNTIME", snippet)
+                self.assertEqual(by_br["aws_bedrock"]["hosts"], ["sdk:boto3 (env/default endpoint)"], snippet)
+
+            # Case D: session.client("s3") without import boto3 also must NOT report Bedrock
+            r_s3_sess = self._write_files(
+                base / "s3_sess",
+                {"src/s3.py": 'def up(session):\n    return session.client("s3")\n', "PRIVACY.md": "Minimal.\n"},
+            )
+            self.assertEqual(run_crosscheck(r_s3_sess)["results"], [])
+
+    def test_trailing_dot_fqdn_hosts_and_mixpanel(self) -> None:
+        self.assertEqual(host_to_vendor("api.openai.com."), "openai")
+        self.assertEqual(host_to_vendor("EU.API.OPENAI.COM."), "openai")
+        self.assertEqual(host_to_vendor("api.openai.com.attacker.example"), "api.openai.com.attacker.example")
+        self.assertEqual(host_to_vendor("mixpanel.com"), "mixpanel")
+        self.assertEqual(host_to_vendor("api-js.mixpanel.com"), "mixpanel")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cases = [
+                ("https://api.openai.com./v1", "openai", "UNDISCLOSED_RUNTIME"),
+                ("https://EU.API.OPENAI.COM./v1", "openai", "UNDISCLOSED_RUNTIME"),
+                ("https://openrouter.ai./api/v1", "openrouter", "UNDISCLOSED_RUNTIME"),
+                ("https://api.openai.com.attacker.org/v1", "api.openai.com.attacker.org", "UNKNOWN_HOST"),
+                ("https://mixpanel.com/track", "mixpanel", "UNDISCLOSED_RUNTIME"),
+                ("https://api-js.mixpanel.com/track", "mixpanel", "UNDISCLOSED_RUNTIME"),
+            ]
+            for i, (url, exp_vendor, exp_verdict) in enumerate(cases):
+                r = self._write_files(
+                    base / f"td_{i}",
+                    {"src/call.py": f'URL = "{url}"\n', "PRIVACY.md": "Minimal privacy notice.\n"},
+                )
+                by_v = {x["vendor"]: x for x in run_crosscheck(r)["results"]}
+                self.assertIn(exp_vendor, by_v, url)
+                self.assertEqual(by_v[exp_vendor]["verdict"], exp_verdict, url)
+                if exp_vendor != "openai":
+                    self.assertNotIn("openai", by_v, url)
+
+            # RFC 2606 .example TLD variant must also NOT match openai
+            r_ex = self._write_files(
+                base / "td_ex",
+                {"src/call.py": 'URL = "https://api.openai.com.attacker.example/v1"\n', "PRIVACY.md": "Minimal.\n"},
+            )
+            self.assertNotIn("openai", {x["vendor"]: x for x in run_crosscheck(r_ex)["results"]})
 
     def test_excluded_dirs_reported_in_audit_and_crosscheck_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -42,7 +42,7 @@ VALID_WAIVER_KINDS = {"BYOK", "OPT_IN", "SELF_HOSTED", "EXCEPTION"}
 # - Never bare "replicate" ("replicate your data") or bare "cohere" ("cohere with").
 # - Separates "azure_openai" from "openai".
 VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
-    "openai": ("api.openai.com", "openai", "chatgpt api"),
+    "openai": ("api.openai.com", "eu.api.openai.com", "us.api.openai.com", "openai", "chatgpt api"),
     "azure_openai": ("openai.azure.com", "azure openai"),
     "azure_ai_inference": ("services.ai.azure.com", "models.inference.ai.azure.com", "azure ai inference"),
     "anthropic": ("api.anthropic.com", "anthropic", "claude api", "claude"),
@@ -87,7 +87,7 @@ VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
     "sentry": ("ingest.sentry.io", "sentry.io", "sentry"),
     "posthog": ("us.i.posthog.com", "eu.i.posthog.com", "app.posthog.com", "posthog.com", "posthog"),
     "segment": ("api.segment.io", "segment.io", "twilio segment"),
-    "mixpanel": ("api.mixpanel.com", "mixpanel"),
+    "mixpanel": ("api.mixpanel.com", "mixpanel.com", "mixpanel"),
     "amplitude": ("api.amplitude.com", "amplitude"),
     "datadog": ("http-intake.logs.datadoghq.com", "datadoghq.com", "datadog"),
 }
@@ -238,6 +238,8 @@ def _parse_policy_blocks(text: str) -> list[dict[str, Any]]:
 
 def host_to_vendor(host: str) -> str:
     h = host.lower().strip()
+    if len(h) >= 2 and h.endswith(".") and not h.endswith(".."):
+        h = h[:-1]
     cls = classify_host(h)
     if cls is not None:
         return cls[0]
