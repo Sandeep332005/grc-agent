@@ -110,9 +110,10 @@ def render_claims_markdown(report: dict[str, Any]) -> str:
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for r in report.get("results", []):
+        reason_cell = str(r["reason"]).replace("|", "\\|")
         lines.append(
             f"| `{r['id']}` | `{r['control_id']}` | `{r['required_status']}` | "
-            f"`{r['actual_status']}` | `{r['verdict']}` | {str(r['reason']).replace('|', '\\|')} |"
+            f"`{r['actual_status']}` | `{r['verdict']}` | {reason_cell} |"
         )
     if not report.get("results"):
         lines.append("| — | — | — | — | — | No claims locked yet. |")

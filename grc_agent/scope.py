@@ -67,12 +67,24 @@ AI_PKG_NAMES = (
     "faiss",
     "qdrant",
     "pinecone",
+    "groq",
+    "cohere",
+    "mistralai",
+    "together",
+    "fireworks",
+    "deepseek",
+    "replicate",
+    "litellm",
+    "portkey_ai",
+    "portkey-ai",
+    "helicone",
+    "xai",
     "mcp",
 )
 
 # Match actual imports / requires rather than arbitrary prose substrings or marker lists.
 _ALT = "|".join(re.escape(p) for p in sorted(AI_PKG_NAMES, key=len, reverse=True))
-_SCOPED_JS_ALTS = r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@langchain/[a-z0-9_-]+|llamaindex|openai|anthropic|langchain|langgraph|onnxruntime|chromadb|pinecone"
+_SCOPED_JS_ALTS = r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@langchain/[a-z0-9_-]+|@mistralai/mistralai|cohere-ai|groq-sdk|together-ai|portkey-ai|replicate|llamaindex|openai|anthropic|langchain|langgraph|onnxruntime|chromadb|pinecone|litellm"
 PY_IMPORT_RE = re.compile(rf"^\s*(?:from\s+({_ALT})(?:[.\s]|$)|import\s+({_ALT})(?:[.\s,]|$))", re.M)
 JS_IMPORT_RE = re.compile(
     rf"""(?:^\s*import\b[^;\n]*?\bfrom\s*|require\s*\(\s*)['"](?:{_SCOPED_JS_ALTS})(?:/[^'"]*)?['"]""",
@@ -99,6 +111,16 @@ def _normalize_ai_name(raw: str) -> str:
         return "google.generativeai"
     if r.startswith("@langchain/"):
         return "langchain"
+    if r.startswith("@mistralai/") or r == "mistralai":
+        return "mistralai"
+    if r in {"cohere-ai", "cohere"}:
+        return "cohere"
+    if r in {"groq-sdk", "groq"}:
+        return "groq"
+    if r in {"together-ai", "together"}:
+        return "together"
+    if r in {"portkey-ai", "portkey_ai"}:
+        return "portkey_ai"
     return (
         r.replace("google-genai", "google.genai")
         .replace("google-generativeai", "google.generativeai")

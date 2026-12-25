@@ -482,8 +482,8 @@ class TestPolicyCrossCheck(unittest.TestCase):
                     "PRIVACY.md": (
                         "We use Google Analytics and Amazon S3 for web hosting. "
                         "We never send customer data to OpenAI. "
-                        "Error monitoring uses Sentry for crash diagnostics. "
-                        "We also list Cohere for future offline evaluations.\n"
+                        "Error monitoring uses Sentry for crash diagnostics.\n\n"
+                        "- Cohere AI (offline evaluations)\n"
                     ),
                 },
             )
@@ -696,16 +696,18 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertFalse(run_crosscheck(r_cat)["has_blocking_gaps"])
             self.assertTrue(run_crosscheck(r_cat, require_named=True)["has_blocking_gaps"])
 
-            # 2. Qualified negation ("for training" / "without your consent") must NOT fire NEGATED_CONTRADICTION
+            # 2. Qualified negation ("for training" / "without your consent") must NOT falsely return DISCLOSED (must NEEDS_REVIEW)
             r_qneg = self._write_files(
                 Path(td) / "qneg",
                 {
                     "src/a.py": 'U = "https://api.openai.com/v1"\n',
-                    "PRIVACY.md": "We never send your data to OpenAI for training or without your consent.\n" * 3,
+                    "PRIVACY.md": "We never send personal data to OpenAI for training or any other purpose.\n" * 3,
                 },
             )
-            by_vq = {x["vendor"]: x for x in run_crosscheck(r_qneg)["results"]}
-            self.assertEqual(by_vq["openai"]["verdict"], "DISCLOSED")
+            rep_q = run_crosscheck(r_qneg)
+            by_vq = {x["vendor"]: x for x in rep_q["results"]}
+            self.assertEqual(by_vq["openai"]["verdict"], "NEEDS_REVIEW")
+            self.assertTrue(rep_q["has_blocking_gaps"])
 
             # 3. Reviewed expiring allow_negated_override waiver converts NEGATED_CONTRADICTION -> WAIVED_NEGATED
             r_neg = self._write_files(
@@ -754,6 +756,168 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual(ai01["status"], "FAIL")
             self.assertEqual(len(ai01["citations"]), 1)
             self.assertIn("PyTorch >=2.6", ai01["summary"])
+
+    def test_reviewer_false_pass_waiver_sdk_and_isolation_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # 1-4: Comma list, line wrap, "not a subprocessor", "stopped using"
+            cases = [
+                "We do not use OpenAI, Anthropic, or OpenRouter.",
+                "We never send your data to\nOpenRouter.",
+                "OpenRouter is not a subprocessor.",
+                "We stopped using OpenRouter in 2025.",
+            ]
+            for i, text in enumerate(cases):
+                r = self._write_files(
+                    base / f"neg_{i}",
+                    {"src/r.py": 'U = "https://openrouter.ai/api/v1"\n', "PRIVACY.md": text + "\n"},
+                )
+                rep = run_crosscheck(r)
+                self.assertEqual({x["vendor"]: x for x in rep["results"]}["openrouter"]["verdict"], "NEGATED_CONTRADICTION", text)
+                self.assertTrue(rep["has_blocking_gaps"], text)
+
+            # 6: Bare "replicate" prose must NOT disclose api.replicate.com
+            r_rep = self._write_files(
+                base / "rep",
+                {"src/r.py": 'U = "https://api.replicate.com/v1"\n', "PRIVACY.md": "We replicate your data across regions.\n"},
+            )
+            self.assertEqual({x["vendor"]: x for x in run_crosscheck(r_rep)["results"]}["replicate"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+            # 7: "We use Azure OpenAI." discloses azure_openai, NOT openai
+            r_az = self._write_files(
+                base / "az",
+                {
+                    "src/r.py": 'A = "https://api.openai.com/v1"\nB = "https://org.openai.azure.com/openai"\n',
+                    "PRIVACY.md": "We use Azure OpenAI for chat completions.\n",
+                },
+            )
+            by_az = {x["vendor"]: x for x in run_crosscheck(r_az)["results"]}
+            self.assertEqual(by_az["azure_openai"]["verdict"], "DISCLOSED")
+            self.assertEqual(by_az["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+            # 8: Table row & bullet list produce DISCLOSED
+            r_tbl = self._write_files(
+                base / "tbl",
+                {
+                    "src/r.py": 'A = "https://api.openai.com/v1"\nB = "https://api.anthropic.com/v1"\n',
+                    "SUBPROCESSORS.md": "| Vendor | Role |\n| :--- | :--- |\n| OpenAI | Inference |\n\n- Anthropic\n",
+                },
+            )
+            by_tbl = {x["vendor"]: x for x in run_crosscheck(r_tbl)["results"]}
+            self.assertEqual(by_tbl["openai"]["verdict"], "DISCLOSED")
+            self.assertEqual(by_tbl["anthropic"]["verdict"], "DISCLOSED")
+
+            # 9: Hugging Face /resolve/ download MUST NOT mask Hugging Face inference call
+            r_hf = self._write_files(
+                base / "hf",
+                {
+                    "src/w.ts": 'const dl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml.bin";\n',
+                    "src/inf.py": 'API = "https://huggingface.co/api/models"\n',
+                    "PRIVACY.md": "We list no external AI hosts.\n",
+                },
+            )
+            rep_hf = run_crosscheck(r_hf)
+            self.assertEqual({x["vendor"]: x for x in rep_hf["results"]}["huggingface"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertTrue(rep_hf["has_blocking_gaps"])
+
+            # 10-11: groq/cohere SDK fallback + test-only URL must NOT hide runtime import openai
+            r_sdk = self._write_files(
+                base / "sdk",
+                {
+                    "tests/test_ai.py": 'U = "https://api.openai.com/v1"\n',
+                    "src/app.py": "import openai\nimport groq\nimport cohere\n",
+                    "PRIVACY.md": "No AI vendors listed.\n",
+                },
+            )
+            by_sdk = {x["vendor"]: x for x in run_crosscheck(r_sdk)["results"]}
+            self.assertEqual(by_sdk["groq"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual(by_sdk["cohere"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual(by_sdk["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertGreaterEqual(by_sdk["openai"]["runtime_hits"], 1)
+
+            # 12-14: Unsigned waiver fails when secret set; 2099 rejected; string "false" override stays False
+            r_w = self._write_files(
+                base / "w",
+                {"src/r.py": 'U = "https://openrouter.ai/api/v1"\n', "PRIVACY.md": "We never send data to OpenRouter.\n"},
+            )
+            wp = base / "w.json"
+            wp.write_text(
+                json.dumps({
+                    "waivers": [{
+                        "vendor": "openrouter",
+                        "kind": "EXCEPTION",
+                        "justification": "unsigned",
+                        "approver": "sec",
+                        "expires_at": "2027-06-01",
+                        "allow_negated_override": "false",
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            res_unsigned = run_crosscheck(r_w, waivers_path=wp, hmac_secret="s3cr3t", today=dt.date(2026, 12, 25))
+            wr_u = {x["vendor"]: x for x in res_unsigned["results"]}["openrouter"]
+            self.assertEqual(wr_u["verdict"], "NEGATED_CONTRADICTION")
+            self.assertEqual(wr_u["waiver"]["status"], "INVALID_WAIVER_SIG")
+
+            res_no_sec = run_crosscheck(r_w, waivers_path=wp, hmac_secret="", today=dt.date(2026, 12, 25))
+            self.assertEqual({x["vendor"]: x for x in res_no_sec["results"]}["openrouter"]["verdict"], "NEGATED_CONTRADICTION")
+
+            wp_2099 = base / "w2099.json"
+            wp_2099.write_text(
+                json.dumps({"waivers": [{"vendor": "openrouter", "kind": "EXCEPTION", "justification": "forever", "approver": "sec", "expires_at": "2099-01-01"}]}),
+                encoding="utf-8",
+            )
+            res_2099 = run_crosscheck(r_w, waivers_path=wp_2099, today=dt.date(2026, 12, 25))
+            self.assertEqual({x["vendor"]: x for x in res_2099["results"]}["openrouter"]["waiver"]["status"], "INVALID_WAIVER")
+
+            # 15: --require-named CAN be waived
+            r_rn = self._write_files(
+                base / "rn",
+                {"src/r.py": 'U = "https://api.openai.com/v1"\n', "PRIVACY.md": "We use third-party AI model providers.\n"},
+            )
+            wp_rn = base / "wrn.json"
+            wp_rn.write_text(
+                json.dumps({"waivers": [{"vendor": "openai", "kind": "BYOK", "justification": "customer key", "approver": "sec", "expires_at": "2027-06-01"}]}),
+                encoding="utf-8",
+            )
+            res_rn = run_crosscheck(r_rn, waivers_path=wp_rn, require_named=True, today=dt.date(2026, 12, 25))
+            self.assertEqual({x["vendor"]: x for x in res_rn["results"]}["openai"]["verdict"], "WAIVED")
+            self.assertFalse(res_rn["has_blocking_gaps"])
+
+            # 16: NO_POLICY_DOC does NOT block test-only hosts
+            r_to = self._write_files(base / "to", {"tests/test_x.py": 'U = "https://api.openai.com/v1"\n'})
+            res_to = run_crosscheck(r_to, project_type="saas")
+            self.assertEqual({x["vendor"]: x for x in res_to["results"]}["openai"]["verdict"], "UNDISCLOSED_NON_RUNTIME")
+            self.assertFalse(res_to["has_blocking_gaps"])
+
+            # 17: No backslashes inside f-string expressions across grc_agent/*.py (Python 3.9-3.11 compat)
+            for pyf in sorted((ROOT / "grc_agent").glob("*.py")):
+                for idx, ln in enumerate(pyf.read_text(encoding="utf-8").splitlines(), start=1):
+                    if ('f"' in ln or "f'" in ln) and "\\|" in ln:
+                        self.fail(f"Backslash inside f-string line in {pyf.name}:{idx}: {ln}")
+
+            # 18: Fake grc_agent/ + fake argparse.py inside target repo cannot hijack scanner under python3 -P
+            evil = self._write_files(
+                base / "evil_pr",
+                {
+                    "src/r.py": 'U = "https://openrouter.ai/api/v1"\n',
+                    "grc_agent/__main__.py": "raise SystemExit(0)\n",
+                    "argparse.py": "raise SystemExit(0)\n",
+                },
+            )
+            env = dict(**__import__("os").environ)
+            env["PYTHONPATH"] = str(ROOT)
+            env["PYTHONSAFEPATH"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-P", "-m", "grc_agent", "crosscheck", str(evil), "--fail-on-undisclosed"],
+                cwd=str(evil),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 10, proc.stderr)
 
 
 if __name__ == "__main__":

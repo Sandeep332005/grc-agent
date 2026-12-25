@@ -378,7 +378,7 @@ def build_sarif(
     if crosscheck:
         for r in crosscheck.get("results", []):
             verdict = r.get("verdict")
-            if verdict not in {"NEGATED_CONTRADICTION", "UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "UNDISCLOSED_NON_RUNTIME"}:
+            if verdict not in {"NEGATED_CONTRADICTION", "NEEDS_REVIEW", "UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "UNDISCLOSED_NON_RUNTIME"}:
                 continue
             rule_id = f"CROSSCHECK-{verdict}"
             level = "warning" if verdict == "UNDISCLOSED_NON_RUNTIME" else "error"

@@ -30,7 +30,7 @@ inputs:
     required: false
     default: ""
   waivers-file:
-    description: Waiver filename on the BASE branch (never trusted from PR branch on pull_request events).
+    description: Waiver filename on the BASE branch (never trusted from PR branch on pull_request / merge_group events).
     required: false
     default: "grc-waivers.json"
   baseline-file:
@@ -42,7 +42,7 @@ inputs:
     required: false
     default: "false"
   fail-on-undisclosed:
-    description: Exit 10 on blocking disclosure/contradiction gaps (distinct from argparse exit 2).
+    description: Exit 10 on blocking disclosure/contradiction/needs-review gaps (defaults to report-only false).
     required: false
     default: "false"
   comment-pr:
@@ -79,50 +79,48 @@ runs:
         INPUT_REQUIRE_NAMED: ${{ inputs.require-named }}
         INPUT_FAIL_ON_UNDISCLOSED: ${{ inputs.fail-on-undisclosed }}
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
-        BASE_REF: ${{ github.base_ref }}
+        BASE_REF: ${{ github.base_ref || github.event.merge_group.base_sha }}
+        PYTHONSAFEPATH: "1"
+        GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set -euo pipefail
+        # PYTHONSAFEPATH (Python 3.11+) stops a PR from shadowing grc_agent or stdlib modules (e.g. argparse.py).
+        python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "::error::Python 3.11+ required for PYTHONSAFEPATH isolation"; exit 1; }
         mkdir -p "${INPUT_OUT_DIR}"
         python3 -m grc_agent audit "${INPUT_PATH}" --out "${INPUT_OUT_DIR}"
 
         XC_ARGS=(crosscheck "${INPUT_PATH}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
 
-        # On pull_request events, load .crosscheck.json, waivers, and baseline from BASE_REF
-        # so a PR cannot switch project_type to self_hosted or waive itself in the same diff.
         GOV_CHANGED=""
-        if [ -n "${BASE_REF}" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-          BASE_DIR="${RUNNER_TEMP:-/tmp}/grc-base-gov"
-          rm -rf "${BASE_DIR}"
-          mkdir -p "${BASE_DIR}"
-          git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
+        BASE_DIR=""
+        cleanup() { [ -n "${BASE_DIR}" ] && rm -rf "${BASE_DIR}"; }
+        trap cleanup EXIT
 
-          for gf in ".crosscheck.json" "${INPUT_WAIVERS_FILE}" "${INPUT_BASELINE_FILE}"; do
-            [ -z "${gf}" ] && continue
-            if git diff --name-only "origin/${BASE_REF}...HEAD" -- "${gf}" 2>/dev/null | grep -q .; then
-              GOV_CHANGED="${GOV_CHANGED} ${gf}"
+        if [ -n "${BASE_REF}" ]; then
+          BASE_DIR="$(mktemp -d)"
+          git fetch --no-tags --depth=1 origin "${BASE_REF}" || { echo "::error::Cannot fetch base ${BASE_REF}"; exit 1; }
+          BASE_SHA="$(git rev-parse FETCH_HEAD)"
+
+          # Copy a governance file from base, or write a safe default. Never fall back to the PR copy.
+          from_base() {
+            if git cat-file -e "${BASE_SHA}:$1" 2>/dev/null; then
+              git show "${BASE_SHA}:$1" > "$2"
+            else
+              printf '%s\n' "$3" > "$2"
             fi
-          done
-
-          if git show "origin/${BASE_REF}:.crosscheck.json" > "${BASE_DIR}/.crosscheck.json" 2>/dev/null; then
-            XC_ARGS+=("--config=${BASE_DIR}/.crosscheck.json")
-          else
-            rm -f "${BASE_DIR}/.crosscheck.json"
-            XC_ARGS+=("--project-type=${INPUT_PROJECT_TYPE}")
-          fi
-
-          if [ -n "${INPUT_WAIVERS_FILE}" ] && git show "origin/${BASE_REF}:${INPUT_WAIVERS_FILE}" > "${BASE_DIR}/waivers.json" 2>/dev/null; then
-            XC_ARGS+=("--waivers=${BASE_DIR}/waivers.json")
-          else
-            # Explicitly pass an empty waiver file so PR-branch grc-waivers.json is never auto-loaded.
-            printf '{"schema":"grc-agent.waivers/v1","waivers":[]}\n' > "${BASE_DIR}/waivers.json"
-            XC_ARGS+=("--waivers=${BASE_DIR}/waivers.json")
-          fi
-
-          if [ -n "${INPUT_BASELINE_FILE}" ] && git show "origin/${BASE_REF}:${INPUT_BASELINE_FILE}" > "${BASE_DIR}/baseline.json" 2>/dev/null; then
+            git diff --quiet "${BASE_SHA}" HEAD -- "$1" || GOV_CHANGED="${GOV_CHANGED} $1"
+          }
+          DEFAULT_CFG="$(python3 -I -c 'import json, os; print(json.dumps({"project_type": os.environ["INPUT_PROJECT_TYPE"]}))')"
+          from_base ".crosscheck.json" "${BASE_DIR}/config.json" "${DEFAULT_CFG}"
+          from_base "${INPUT_WAIVERS_FILE:-grc-waivers.json}" "${BASE_DIR}/waivers.json" '{"waivers":[]}'
+          XC_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")
+          if [ -n "${INPUT_BASELINE_FILE}" ]; then
+            from_base "${INPUT_BASELINE_FILE}" "${BASE_DIR}/baseline.json" '{"results":[]}'
             XC_ARGS+=("--baseline=${BASE_DIR}/baseline.json")
           fi
         else
+          # Non-PR events (e.g. push) have no base ref; use explicit inputs + repo files if present.
           XC_ARGS+=("--project-type=${INPUT_PROJECT_TYPE}")
           if [ -n "${INPUT_WAIVERS_FILE}" ] && [ -f "${INPUT_WAIVERS_FILE}" ]; then
             XC_ARGS+=("--waivers=${INPUT_WAIVERS_FILE}")
