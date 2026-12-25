@@ -1,13 +1,13 @@
-# Policy ↔ Code ↔ Evidence Cross-Check — gemini-upstream
+# Policy ↔ Code ↔ Evidence Cross-Check — gemini-cli
 
 > **Scope & Honest Boundary:** Flags **possible disclosure gaps** only — never formal legal compliance verdicts. Calling a host does **not** prove personal data is sent; regional endpoints matter for cross-border review (DPDP Sec.16 / GDPR Ch.V); zero-retention and no-training terms are contractual and cannot be proven from code.
 
-- **Project type:** `library` | **Target commit:** `60f8082b14ffa7f10b608270232f3f57b5abbec8` (`HEAD`) | **Tool commit:** `d50d4a6e820a9100fb6c086aa660a0f6d74ed160`
-- **Generated (UTC):** `2026-12-25T13:15:09+00:00`
+- **Project type:** `library` | **Target commit:** `60f8082b14ffa7f10b608270232f3f57b5abbec8` (`HEAD`) | **Tool commit:** `4ec3ecdbc9f2ccb74ca7fc64d377003f19899d9d`
+- **Generated (UTC):** `2026-12-25T13:17:04+00:00`
 - **Blocking gaps present:** `False` | **Require named:** `False` | **Baseline active:** `False`
 - **Policies loaded:** 2 | **Waivers:** `none` | **Local inference refs:** `1` | **Unscanned >1.5MB:** `1`
 - **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)
-- **Summary:** Disclosed `3` · By-category `0` · Model-DL `1` · Unknown host `14` · First-party `1` · BYOK `0` · Waived `0` · Waived-neg `0` · Baseline `0` · Self-hosted/Lib `0` · Needs review `0` · Negated `0` · Undisclosed RT `0` · Non-RT `0` · No policy `0` · Policy-only `0`
+- **Summary:** Disclosed `3` · By-category `0` · Model-DL `1` · Unknown host `12` · First-party `1` · BYOK `0` · Waived `0` · Waived-neg `0` · Baseline `0` · Self-hosted/Lib `0` · Needs review `0` · Negated `0` · Undisclosed RT `0` · Non-RT `0` · No policy `0` · Policy-only `0`
 
 ## Vendor & Sink Disclosure Matrix
 
@@ -15,13 +15,11 @@
 | :--- | :--- | :---: | :---: | :--- | :--- | :--- |
 | `accounts.google.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/billing/billing.ts:52` (f:`e66f3a31` l:`491b3cc0`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `ai.google.dev` | `DISCLOSED` | `high` | 3/0/0 | `packages/cli/src/commands/gemma/setup.ts:188` (f:`cb387599` l:`dbc48b30`)<br>`packages/cli/src/ui/privacy/GeminiPrivacyNotice.tsx:47` (f:`88144705` l:`75e1d04c`) | `docs/resources/tos-privacy.md:47` (`522e2c6f`)<br>`docs/resources/tos-privacy.md:48` (`522e2c6f`) | External host referenced in code appears in policy text. |
-| `aiplatform.eu.rep.googleapis.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/core/contentGenerator.ts:131` (f:`dabe4942` l:`8c850453`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
-| `aiplatform.us.rep.googleapis.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/core/contentGenerator.ts:130` (f:`dabe4942` l:`60884166`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `aistudio.google.com` | `UNKNOWN_HOST` | `high` | 2/0/0 | `packages/cli/src/ui/auth/ApiAuthDialog.tsx:119` (f:`2b9d3228` l:`14de2852`)<br>`packages/cli/src/ui/privacy/GeminiPrivacyNotice.tsx:50` (f:`88144705` l:`20089dec`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `cloud.google.com` | `DISCLOSED` | `high` | 3/0/0 | `packages/cli/src/ui/hooks/useQuotaAndFallback.ts:188` (f:`1f5d3634` l:`55d935ba`)<br>`packages/cli/src/ui/privacy/CloudPaidPrivacyNotice.tsx:51` (f:`e9a58cc4` l:`0bf19b89`) | `docs/resources/tos-privacy.md:49` (`522e2c6f`)<br>`docs/resources/tos-privacy.md:91` (`522e2c6f`) | External host referenced in code appears in policy text. |
 | `cloudcode-pa.googleapis.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/code_assist/server.ts:73` (f:`34c51c4a` l:`d3ec68da`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `codeassist.google.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/code_assist/oauth2.ts:443` (f:`a3f8c55a` l:`09d20c9a`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
-| `google_ai` | `FIRST_PARTY` | `high` | 6/0/13 | `packages/core/src/core/contentGenerator.ts:127` (f:`dabe4942` l:`b6b31c6d`)<br>`packages/core/src/core/loggingContentGenerator.ts:227` (f:`798a25aa` l:`45ac8933`) | `docs/resources/tos-privacy.md:31` (`522e2c6f`)<br>`docs/resources/tos-privacy.md:47` (`522e2c6f`) | Configured as first-party vendor (INFO; not a third-party subprocessor). Detected endpoint region(s): us-central1 (review DPDP Sec.16 / GDPR Ch.V). |
+| `google_ai` | `FIRST_PARTY` | `high` | 8/0/13 | `packages/core/src/core/contentGenerator.ts:127` (f:`dabe4942` l:`b6b31c6d`)<br>`packages/core/src/core/contentGenerator.ts:130` (f:`dabe4942` l:`60884166`) | `docs/resources/tos-privacy.md:31` (`522e2c6f`)<br>`docs/resources/tos-privacy.md:47` (`522e2c6f`) | Configured as first-party vendor (INFO; not a third-party subprocessor). Detected endpoint region(s): us-central1 (review DPDP Sec.16 / GDPR Ch.V). |
 | `huggingface` | `MODEL_DOWNLOAD` | `high` | 1/0/0 | `packages/core/src/voice/whisperModelManager.ts:140` (f:`17d84270` l:`3154290c`) | — | Model weights/artifact download URL (does not imply user data or prompts are uploaded; verify license & provenance). |
 | `iamcredentials.googleapis.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/core/src/mcp/sa-impersonation-provider.ts:20` (f:`6ff86a5a` l:`2bbe5680`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `jsonplaceholder.typicode.com` | `UNKNOWN_HOST` | `high` | 1/0/0 | `packages/cli/src/commands/extensions/examples/mcp-server/example.js:24` (f:`3029738a` l:`0dd5cd69`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
