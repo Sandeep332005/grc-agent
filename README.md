@@ -76,10 +76,10 @@ jobs:
 These two committed reports are smoke tests showing noise filtering and commit anchoring — **not** a precision/recall benchmark. A real evaluation requires 15–20 hand-labeled SaaS repositories with real policies (planned next).
 
 - **[`examples/benchmarks/langfuse/crosscheck.md`](examples/benchmarks/langfuse/crosscheck.md)** (`ee7f4624`, upstream commit; `--project-type=self_hosted --first-party=langfuse`):
-  - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns 11 providers into `INFO_SELF_HOSTED_OR_LIB`. The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
-  - Demonstrates path-scope split (`aws_bedrock` `0/0/7` test-only, `huggingface` `0/0/1` Storybook, `sentry` `1/8/0` CI lockfiles), `8` local inference refs isolated, and cross-border regions (`eu-central-1`, `eu-west-1`, `us-east-1`, `us-east5`).
+  - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns `12` providers into `INFO_SELF_HOSTED_OR_LIB` (`langfuse` is `FIRST_PARTY`, plus `41` unlisted `https://` `UNKNOWN_HOST` review URLs). The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
+  - Demonstrates path-scope split (`aws_bedrock` `2/0/7`, `huggingface` `1/0/1`, `sentry` `1/8/0` incl. CI lockfiles), `8` local inference refs isolated, and cross-border regions (`eu-central-1`, `eu-west-1`, `eu-west-2`, `us-east-1`, `us-east5`).
 - **[`examples/benchmarks/gemini-cli/crosscheck.md`](examples/benchmarks/gemini-cli/crosscheck.md)** (upstream `origin/main` commit `60f8082b`; `--project-type=library --first-party=google_ai`):
-  - `google_ai` tagged **`FIRST_PARTY`**; `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) is classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.
+  - `google_ai` tagged **`FIRST_PARTY`** (`8/0/17`, including `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com`, and template-interpolated `${location}-aiplatform.googleapis.com`), `4` `DISCLOSED` docs/service hosts, `16` `UNKNOWN_HOST` URLs, `1` unscanned file `>1.5 MB`, and `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.
 
 *(Synthetic fixture [`examples/flawed-ai-app`](examples/flawed-ai-app): `16/16` exact match, `precision=1.000`, `recall=1.000` — **from our own 7-file synthetic fixture only**, not real-world accuracy.)*
 
@@ -107,7 +107,8 @@ These two committed reports are smoke tests showing noise filtering and commit a
 ### Honest Boundary
 - **Calling a host ≠ sending personal data.** No taint/dataflow tracing yet.
 - **Catalog coverage limit:** Only listed vendors/SDKs/hosts are matched automatically; unlisted runtime `https://` endpoints are surfaced as **`UNKNOWN_HOST`** for human review. Dynamic URLs assembled across variables can be missed.
-- **Walker & skip-dir limits:** Tracked files inside `build/` or `dist/` **are** scanned; `grc-audit-out/`, custom `--out`/`--exclude-dir` directories, symlinks, `.git/`, `node_modules/`, and `.venv/` are excluded. Unscanned files over `1.5 MB` are listed explicitly in `skipped_large_files`.
+- **Bounded hostname & SDK precision:** Extracts hostnames in one linear pass and maps them against a single host catalog (`abom.classify_host`); `UNKNOWN_HOST` applies only when a host does not map to a known vendor. Telemetry SDKs (`sentry_sdk`, `posthog`, `langfuse`) map to category `"telemetry"` (so `"AI providers"` never discloses telemetry), AI proxies map to `"ai_proxy"`, and `boto3` is ignored on S3-only / manifest-only repos without `bedrock` usage.
+- **Walker & skip-dir limits:** Tracked files inside `build/` or `dist/` **are** scanned; `grc-audit-out/`, valid descendant `--out`/`--exclude-dir` directories, symlinks, `.git/`, `node_modules/`, and `.venv/` are excluded. Passing `--out .` or an `--exclude-dir` that equals/contains the repository fails with an error instead of running an empty scan. Unscanned files over `1.5 MB` are listed explicitly in `skipped_large_files`.
 - **Contractual terms** (DPAs, zero-retention, no-training, consent wording) and off-repo controls (`ORG-01`: cloud MFA, live SIEM, backups, HR) cannot be proven from git alone.
 - **PyTorch `torch.load` (`AI-01`):** PyTorch `>=2.6` defaults to `weights_only=True` unless `weights_only=False` or `pickle_module=` is passed.
 - **Self-audit separation:** `examples/flawed-ai-app/` intentionally contains planted `FAIL`s; measure tool hygiene separately from fixture tests.
