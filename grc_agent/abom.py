@@ -27,7 +27,7 @@ MODEL_ID_RE = re.compile(
 
 # Direct AI provider APIs (incl. Azure OpenAI/Inference, Deepgram, ElevenLabs, AssemblyAI, Voyage, Cerebras, NVIDIA)
 EXTERNAL_AI_HOSTS_RE = re.compile(
-    r"""(?i)\b(api\.openai\.com|[a-z0-9-]+\.openai\.azure\.com|[a-z0-9-]+\.services\.ai\.azure\.com|models\.inference\.ai\.azure\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com|vertexai\.googleapis\.com|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|api\.cohere\.(?:ai|com)|api\.groq\.com|api\.together\.xyz|api\.mistral\.ai|huggingface\.co|api\.fireworks\.ai|api\.perplexity\.ai|api\.deepseek\.com|api\.x\.ai|api\.replicate\.com|api\.deepgram\.com|api\.elevenlabs\.io|api\.assemblyai\.com|api\.voyageai\.com|api\.cerebras\.ai|integrate\.api\.nvidia\.com|build\.nvidia\.com)\b"""
+    r"""(?i)\b(api\.openai\.com|[a-z0-9-]+\.openai\.azure\.com|[a-z0-9-]+\.services\.ai\.azure\.com|models\.inference\.ai\.azure\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|(?:[a-z0-9.-]+)?aiplatform(?:\.[a-z0-9-]+)?\.googleapis\.com|vertexai\.googleapis\.com|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|api\.cohere\.(?:ai|com)|api\.groq\.com|api\.together\.xyz|api\.mistral\.ai|huggingface\.co|api\.fireworks\.ai|api\.perplexity\.ai|api\.deepseek\.com|api\.x\.ai|api\.replicate\.com|api\.deepgram\.com|api\.elevenlabs\.io|api\.assemblyai\.com|api\.voyageai\.com|api\.cerebras\.ai|integrate\.api\.nvidia\.com|build\.nvidia\.com)\b"""
 )
 
 # AI gateway / proxy routing hosts
@@ -51,8 +51,11 @@ IGNORED_GENERIC_HOSTS = {
     "pypi.org", "files.pythonhosted.org", "docs.python.org", "json-schema.org", "json.schemastore.org",
     "w3.org", "www.w3.org", "example.com", "www.example.com", "example.org", "localhost",
     "127.0.0.1", "img.shields.io", "shields.io", "badgen.net", "opensource.org", "mit-license.org",
-    "apache.org", "www.apache.org", "creativecommons.org",
+    "apache.org", "www.apache.org", "creativecommons.org", "developers.google.com",
+    "docs.aws.amazon.com", "code.visualstudio.com", "commons.wikimedia.org", "wikipedia.org",
+    "en.wikipedia.org", "schemas.microsoft.com",
 }
+IGNORED_HOST_TLDS = (".example", ".invalid", ".local", ".localhost", ".test")
 
 REGION_RE = re.compile(
     r"""(?i)\b((?:us|eu|ap|ca|sa|me|af)-(?:east|west|central|south|north|southeast|northeast|southcentral)-[1-9]|(?:us|europe|asia)-(?:central|east|west|north|south|northeast|southeast)[1-9])\b"""
@@ -95,12 +98,15 @@ def classify_path_scope(rel: str) -> str:
         return "non_runtime"
     if (
         name_l.startswith("test_")
+        or name_l in {"tests.rs", "tests.py", "tests.ts", "tests.js", "test.rs", "test.py"}
         or name_l.endswith((
-            "_test.py", ".test.ts", ".test.tsx", ".test.js",
+            "_test.py", "_test.rs", ".test.ts", ".test.tsx", ".test.js",
+            ".clienttest.ts", ".clienttest.tsx", ".clienttest.js",
             ".spec.ts", ".spec.js", ".eval.ts", ".eval.py",
             ".stories.tsx", ".stories.ts", ".stories.jsx", ".stories.js",
         ))
         or ".test." in name_l
+        or ".clienttest." in name_l
         or ".spec." in name_l
         or ".stories." in name_l
     ):
@@ -268,9 +274,9 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             for m in GENERIC_HTTPS_HOST_RE.finditer(txt):
                 uhost = m.group(1).lower()
                 ln = _line_of(txt, m.start())
-                if (uhost, ln) in known_on_line or uhost in IGNORED_GENERIC_HOSTS:
+                if (uhost, ln) in known_on_line or uhost in IGNORED_GENERIC_HOSTS or uhost.endswith(IGNORED_HOST_TLDS):
                     continue
-                if any(uhost.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
+                if uhost.startswith(("docs.", "developer.", "developers.", "schemas.")) or any(uhost.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
                     continue
                 line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
                 if line_txt.lstrip().startswith(("#", "//", "*")):

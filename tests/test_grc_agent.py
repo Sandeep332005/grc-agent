@@ -947,7 +947,7 @@ class TestPolicyCrossCheck(unittest.TestCase):
                     "src/c.vue": "<script>const u = 'https://api.deepgram.com/v1';</script>\n",
                     "src/d.tf": 'endpoint = "https://api.cerebras.ai/v1"\n',
                     ".env.production": "VOICE_URL=https://api.elevenlabs.io/v1\n",
-                    "src/custom.ts": 'const r = "https://custom-processor.acme.invalid/v1";\n',
+                    "src/custom.ts": 'const r = "https://custom-processor.acme.org/v1";\n',
                     "requirements.txt": "langchain-openai==0.1.0\nsentry-sdk==2.0.0\n",
                     "PRIVACY.md": "We list no external services yet.\n",
                 },
@@ -964,7 +964,7 @@ class TestPolicyCrossCheck(unittest.TestCase):
             by_cov = {x["vendor"]: x for x in run_crosscheck(r_cov, abom=ab_cov)["results"]}
             for v in ("openai", "openrouter", "google_ai", "aws_bedrock", "deepgram", "cerebras", "elevenlabs"):
                 self.assertEqual(by_cov[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
-            self.assertEqual(by_cov["custom-processor.acme.invalid"]["verdict"], "UNKNOWN_HOST")
+            self.assertEqual(by_cov["custom-processor.acme.org"]["verdict"], "UNKNOWN_HOST")
 
             # Sec 3: audit excludes own grc-audit-out + custom out dir; tracked build/ IS scanned
             r_self = self._write_files(
