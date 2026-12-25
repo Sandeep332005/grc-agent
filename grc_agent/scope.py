@@ -95,6 +95,7 @@ AI_PKG_NAMES = (
     "portkey_ai",
     "portkey-ai",
     "helicone",
+    "openrouter",
     "xai",
     "deepgram",
     "elevenlabs",
@@ -352,6 +353,23 @@ def _is_under_excluded(rel: str, excluded_prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def format_excluded_dirs(repo: Path, exclude_dirs: set[Path] | None) -> list[str]:
+    """Validate and normalize excluded directory labels relative to repo (raises ValueError if repo itself is excluded)."""
+    repo = repo.resolve()
+    labels: list[str] = []
+    for ex in exclude_dirs or set():
+        ex_r = ex.resolve()
+        if ex_r == repo or ex_r in repo.parents:
+            raise ValueError(f"Excluded directory '{ex_r}' cannot be or contain repository '{repo}'.")
+        try:
+            rel_ex = ex_r.relative_to(repo).as_posix().rstrip("/")
+            if rel_ex and rel_ex != ".":
+                labels.append(rel_ex)
+        except ValueError:
+            labels.append(str(ex_r))
+    return sorted(set(labels))
+
+
 def iter_repo_files(
     repo: Path,
     only_rel: set[str] | None = None,
@@ -362,18 +380,9 @@ def iter_repo_files(
     Always excludes `grc-audit-out/`, any caller-specified `exclude_dirs`, and symlinks.
     """
     repo = repo.resolve()
-    excluded_prefixes_list: list[str] = []
-    for ex in exclude_dirs or set():
-        ex_r = ex.resolve()
-        if ex_r == repo or ex_r in repo.parents:
-            raise ValueError(f"Excluded directory '{ex_r}' cannot be or contain repository '{repo}'.")
-        try:
-            rel_ex = ex_r.relative_to(repo).as_posix()
-            if rel_ex and rel_ex != ".":
-                excluded_prefixes_list.append(rel_ex.rstrip("/"))
-        except ValueError:
-            pass
-    excluded_prefixes = tuple(excluded_prefixes_list)
+    excluded_prefixes = tuple(
+        lbl for lbl in format_excluded_dirs(repo, exclude_dirs) if not lbl.startswith("/")
+    )
 
     seen = _tracked_files(repo)
     for root, dirs, files in os.walk(repo):
@@ -504,6 +513,7 @@ def discover_scope(
         "repo_name": repo.name,
         "git": git_info(repo),
         "changed_only": changed_only and only_rel is not None,
+        "excluded_dirs": format_excluded_dirs(repo, exclude_dirs),
         "total_files_scanned": total_files,
         "skipped_large_files": skipped_large_files,
         "languages": sorted(languages),

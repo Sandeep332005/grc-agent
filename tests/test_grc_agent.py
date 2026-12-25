@@ -985,20 +985,38 @@ class TestPolicyCrossCheck(unittest.TestCase):
         import time
 
         with tempfile.TemporaryDirectory() as td:
-            r = self._write_files(
-                Path(td) / "redos",
+            base = Path(td)
+            # Single 1.4 MB files (< MAX_FILE_BYTES=1,500,000) MUST actually be scanned, NOT skipped!
+            r_dash = self._write_files(
+                base / "redos_dash",
+                {"src/dash.py": 'S = "' + ("a-" * 700_000) + '"\n'},
+            )
+            r_dots = self._write_files(
+                base / "redos_dots",
                 {
-                    "src/dash.py": 'S = "' + ("a-" * 100_000) + '"\n',
-                    "src/dots.py": 'D = "' + ("a." * 100_000) + '"\n',
-                    ".github/workflows/ci.yml": "jobs:\n  build:\n" + (" " * 50_000) + "name: ok\n",
+                    "src/dots.py": 'D = "' + ("a." * 700_000) + '"\n',
+                    ".github/workflows/ci.yml": "jobs:\n  build:\n" + (" " * 100_000) + "name: ok\n",
                 },
             )
+            self.assertLess((r_dash / "src/dash.py").stat().st_size, 1_500_000)
+            self.assertGreater((r_dash / "src/dash.py").stat().st_size, 1_400_000)
+            self.assertLess((r_dots / "src/dots.py").stat().st_size, 1_500_000)
+            self.assertGreater((r_dots / "src/dots.py").stat().st_size, 1_400_000)
+
             t0 = time.perf_counter()
-            ab = generate_abom(r)
-            collect_evidence(r)
+            ab_dash = generate_abom(r_dash)
+            ab_dots = generate_abom(r_dots)
+            ev_dash = collect_evidence(r_dash)
+            ev_dots = collect_evidence(r_dots)
             elapsed = time.perf_counter() - t0
+
             self.assertLess(elapsed, 2.0)
-            self.assertEqual(ab["unknown_external_hosts"], {})
+            self.assertEqual(ab_dash["skipped_large_files"], [])
+            self.assertEqual(ab_dots["skipped_large_files"], [])
+            self.assertEqual(ev_dash["scope"]["skipped_large_files"], [])
+            self.assertEqual(ev_dots["scope"]["skipped_large_files"], [])
+            self.assertEqual(ab_dash["unknown_external_hosts"], {})
+            self.assertEqual(ab_dots["unknown_external_hosts"], {})
 
     def test_telemetry_and_proxy_sdks_keep_own_categories(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1017,7 +1035,21 @@ class TestPolicyCrossCheck(unittest.TestCase):
             for v in ("sentry", "posthog", "langfuse", "litellm"):
                 self.assertEqual(by_v[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
             self.assertTrue(rep["has_blocking_gaps"])
-            # Telemetry SDKs alone must not trigger "no_third_party_ai" contradiction
+            self.assertEqual([c["check_id"] for c in rep["prose_contradictions"]], ["no_third_party_ai"])
+
+            # Runtime AI proxy SDK alone (e.g. openrouter, portkey_ai, helicone) MUST still trigger "no_third_party_ai"!
+            r_proxy_only = self._write_files(
+                base / "proxy_contradict",
+                {
+                    "src/proxy.py": "import openrouter\n",
+                    "PRIVACY.md": "We do not use third-party AI.\n",
+                },
+            )
+            rep_px = run_crosscheck(r_proxy_only)
+            self.assertEqual({x["vendor"]: x for x in rep_px["results"]}["openrouter"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual([c["check_id"] for c in rep_px["prose_contradictions"]], ["no_third_party_ai"])
+
+            # Telemetry SDKs alone MUST NOT trigger "no_third_party_ai" contradiction
             r_just_sentry = self._write_files(
                 base / "just_sentry",
                 {
@@ -1042,6 +1074,19 @@ class TestPolicyCrossCheck(unittest.TestCase):
     def test_boto3_s3_only_vs_bedrock_including_manifests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
+            # Case A: source code boto3 S3-only (no requirements.txt) -> NOT Bedrock
+            r_s3_code = self._write_files(
+                base / "s3_code_only",
+                {
+                    "src/s3.py": 'import boto3\ns3 = boto3.client("s3")\ns3.upload_file("a", "b", "c")\n',
+                    "PRIVACY.md": "Minimal privacy notice.\n",
+                },
+            )
+            ab_s3_code = generate_abom(r_s3_code)
+            self.assertNotIn("boto3", ab_s3_code["ai_sdks"])
+            self.assertEqual(run_crosscheck(r_s3_code, abom=ab_s3_code)["results"], [])
+
+            # Case B: requirements.txt + source code S3-only -> NOT Bedrock
             r_s3 = self._write_files(
                 base / "s3_only",
                 {
@@ -1054,6 +1099,7 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertNotIn("boto3", ab_s3["ai_sdks"])
             self.assertEqual(run_crosscheck(r_s3, abom=ab_s3)["results"], [])
 
+            # Case C: source code boto3.client("bedrock-runtime") with NO hostname -> MUST report aws_bedrock!
             r_br = self._write_files(
                 base / "br",
                 {
@@ -1063,6 +1109,52 @@ class TestPolicyCrossCheck(unittest.TestCase):
             )
             by_br = {x["vendor"]: x for x in run_crosscheck(r_br)["results"]}
             self.assertEqual(by_br["aws_bedrock"]["verdict"], "UNDISCLOSED_RUNTIME")
+            self.assertEqual(by_br["aws_bedrock"]["hosts"], ["sdk:boto3 (env/default endpoint)"])
+
+    def test_excluded_dirs_reported_in_audit_and_crosscheck_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = self._write_files(
+                base / "repo",
+                {
+                    "src/secret_ai.py": 'U = "https://openrouter.ai/api/v1"\n',
+                    "app/ok.py": 'print("ok")\n',
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            # Skipping `src` via --exclude-dir MUST be disclosed in both JSON and Markdown
+            md_out = base / "xc.md"
+            json_out = base / "xc.json"
+            cli_main(["crosscheck", str(repo), "--exclude-dir", str(repo / "src"), "-o", str(json_out), "--md-out", str(md_out)])
+            xc = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(xc["excluded_dirs"], ["src"])
+            self.assertIn("**Excluded dirs:** `src`", md_out.read_text(encoding="utf-8"))
+
+            # Audit --out custom_out also records custom_out in audit-report.md & evidence.json
+            out_a = repo / "custom_out"
+            cli_main(["audit", str(repo), "--out", str(out_a)])
+            ev = json.loads((out_a / "evidence.json").read_text(encoding="utf-8"))
+            self.assertEqual(ev["scope"]["excluded_dirs"], ["custom_out"])
+            self.assertIn("**Excluded dirs:** `custom_out`", (out_a / "audit-report.md").read_text(encoding="utf-8"))
+
+            # Regional OpenAI endpoint (eu.api.openai.com) vs attacker SSRF suffix & docs URLs
+            r_eu = self._write_files(
+                base / "eu_openai",
+                {
+                    "src/ai.py": (
+                        'A = "https://eu.api.openai.com/v1"\n'
+                        'B = "https://api.openai.com.attacker.example/v1"\n'
+                        '// https://docs.litellm.ai/docs/proxy\n'
+                    ),
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            ab_eu = generate_abom(r_eu)
+            self.assertIn("eu.api.openai.com", ab_eu["external_ai_hosts"])
+            self.assertNotIn("api.openai.com.attacker.example", ab_eu["external_ai_hosts"])
+            self.assertEqual(ab_eu["ai_proxy_hosts"], {})
+            by_eu = {x["vendor"]: x for x in run_crosscheck(r_eu, abom=ab_eu)["results"]}
+            self.assertEqual(by_eu["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
 
     def test_audit_out_dot_and_exclude_dir_parent_fail_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .abom import classify_host, generate_abom
-from .scope import git_info, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
+from .scope import format_excluded_dirs, git_info, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
 
 EXTRA_SUBPROCESSOR_NAMES = {"subprocessors.md", "sub-processors.md", "subprocessor.md", "vendors.md", "dpa.md"}
 MAX_POLICY_URL_BYTES = 2_000_000
@@ -649,8 +649,9 @@ def run_crosscheck(
         entry["categories"].add(sdk_category)
         if existing is None:
             entry["confidence"] = "medium"
+        entry["hosts"].add(sdk_host := f"sdk:{sdk} (env/default endpoint)")
         occ = {
-            "host": f"sdk:{sdk} (env/default endpoint)",
+            "host": sdk_host,
             "category": sdk_category,
             "file": chosen["file"],
             "line": 1,
@@ -865,6 +866,7 @@ def run_crosscheck(
         "first_party_vendors": sorted(first_party),
         "byok_providers": sorted(byok),
         "local_inference_count": len(abom_data.get("local_inference", [])),
+        "excluded_dirs": format_excluded_dirs(repo, exclude_dirs),
         "skipped_large_files": abom_data.get("skipped_large_files", []),
         "policies_loaded": [
             {k: s[k] for k in ("label", "origin", "commit", "kind", "sha256", "fetched_at") if k in s}
@@ -881,6 +883,8 @@ def run_crosscheck(
 
 def render_crosscheck_markdown(report: dict[str, Any]) -> str:
     s = report.get("summary", {})
+    ex_dirs = report.get("excluded_dirs", [])
+    ex_text = ", ".join(f"`{d}`" for d in ex_dirs) if ex_dirs else "`none`"
     lines = [
         f"# Policy ↔ Code ↔ Evidence Cross-Check — {report.get('repo_name', 'repository')}",
         "",
@@ -891,7 +895,7 @@ def render_crosscheck_markdown(report: dict[str, Any]) -> str:
         f"- **Project type:** `{report.get('project_type', 'saas')}` | **Target commit:** `{report.get('git_commit', 'non-git')}` (`{report.get('git_branch', 'unknown')}`) | **Tool commit:** `{report.get('tool_commit', 'non-git')}`",
         f"- **Generated (UTC):** `{report.get('generated_at', '')}`",
         f"- **Blocking gaps present:** `{report.get('has_blocking_gaps', False)}` | **Require named:** `{report.get('require_named', False)}` | **Baseline active:** `{report.get('baseline_applied', False)}`",
-        f"- **Policies loaded:** {len(report.get('policies_loaded', []))} | **Waivers:** `{report.get('waivers_file') or 'none'}` | **Local inference refs:** `{report.get('local_inference_count', 0)}` | **Unscanned >1.5MB:** `{len(report.get('skipped_large_files', []))}`",
+        f"- **Policies loaded:** {len(report.get('policies_loaded', []))} | **Waivers:** `{report.get('waivers_file') or 'none'}` | **Local inference refs:** `{report.get('local_inference_count', 0)}` | **Unscanned >1.5MB:** `{len(report.get('skipped_large_files', []))}` | **Excluded dirs:** {ex_text}",
         f"- **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)",
         f"- **Summary:** Disclosed `{s.get('DISCLOSED', 0)}` · By-category `{s.get('DISCLOSED_BY_CATEGORY', 0)}` · Model-DL `{s.get('MODEL_DOWNLOAD', 0)}` · Unknown host `{s.get('UNKNOWN_HOST', 0)}` · "
         f"First-party `{s.get('FIRST_PARTY', 0)}` · BYOK `{s.get('BYOK_USER_CHOICE', 0)}` · Waived `{s.get('WAIVED', 0)}` · Waived-neg `{s.get('WAIVED_NEGATED', 0)}` · "

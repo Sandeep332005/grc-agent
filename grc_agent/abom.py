@@ -14,6 +14,7 @@ from .scope import (
     CONFIG_EXTS,
     MODEL_EXTS,
     detect_ai_sdks_in_text,
+    format_excluded_dirs,
     is_docker_like_file,
     is_env_like_file,
     iter_repo_files,
@@ -102,11 +103,13 @@ def _is_valid_hostname(h: str) -> bool:
 def classify_host(host: str) -> tuple[str, str] | None:
     """Return `(vendor_id, category)` for a known AI/proxy/telemetry host, else `None`."""
     h = host.lower().strip()
-    if len(h) > 253:
+    if len(h) > 253 or h.startswith(("docs.", "developer.", "developers.", "schemas.")):
         return None
     direct = EXACT_VENDOR_HOSTS.get(h)
     if direct is not None:
         return direct
+    if h.endswith(".api.openai.com") and len(h) > len(".api.openai.com"):
+        return ("openai", "ai_api")
     if h.endswith(".openai.azure.com") and len(h) > len(".openai.azure.com"):
         return ("azure_openai", "ai_api")
     if h.endswith(".services.ai.azure.com") and len(h) > len(".services.ai.azure.com"):
@@ -121,6 +124,8 @@ def classify_host(host: str) -> tuple[str, str] | None:
         return ("posthog", "telemetry")
     if h.endswith(".datadoghq.com"):
         return ("datadog", "telemetry")
+    if h.endswith(".cloud.langfuse.com"):
+        return ("langfuse", "telemetry")
     return None
 
 
@@ -427,6 +432,7 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "repo_name": repo.name,
         "repo_path": str(repo),
+        "excluded_dirs": format_excluded_dirs(repo, exclude_dirs),
         "skipped_large_files": skipped_large_files,
         "ai_sdks": {k: ai_sdks[k] for k in sorted(ai_sdks)},
         "models_referenced": {k: models_seen[k] for k in sorted(models_seen)},

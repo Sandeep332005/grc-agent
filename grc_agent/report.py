@@ -60,6 +60,8 @@ def render_audit_markdown(
     counts = evidence.get("summary", {})
     controls = evidence.get("controls", [])
 
+    ex_dirs = scope.get("excluded_dirs", [])
+    ex_text = ", ".join(f"`{d}`" for d in ex_dirs) if ex_dirs else "`none`"
     lines: list[str] = [
         f"# Pre-Audit Readiness Report — {scope.get('repo_name', 'repository')}",
         "",
@@ -70,7 +72,7 @@ def render_audit_markdown(
         f"- **Commit / Branch:** `{git.get('commit', 'non-git')}` (`{git.get('branch', 'unknown')}`)",
         f"- **Generated (UTC):** `{evidence.get('generated_at', '')}`",
         f"- **Scan time:** `{evidence.get('elapsed_ms', 0)} ms` across `{scope.get('total_files_scanned', 0)}` file(s)",
-        f"- **Unscanned >1.5MB:** `{len(scope.get('skipped_large_files', []))}`",
+        f"- **Unscanned >1.5MB:** `{len(scope.get('skipped_large_files', []))}` | **Excluded dirs:** {ex_text}",
         f"- **Catalog version:** `{evidence.get('catalog_version', '')}`",
         "",
         "## Summary",
