@@ -48,7 +48,10 @@ docker run --rm -v "$PWD:/repo:ro" grc-agent crosscheck /repo
   - Fetches the base ref/SHA and exits with an error if the fetch fails (never treats failed fetch as "file absent").
   - Loads `.crosscheck.json`, `grc-waivers.json`, and any baseline **strictly from base**, writing safe defaults when absent on base so a PR cannot add its own first `.crosscheck.json` or waiver.
   - Uses `git diff --quiet <base_sha> HEAD` (shallow-safe) to flag governance edits.
-- **Required in your own repository:** `.github/CODEOWNERS` in *this* repo protects only *this* repo. In your repo, configure a **required status check** and **`CODEOWNERS` on `.github/workflows/`** with code-owner review enforced so a PR cannot delete or weaken the workflow. Note that `push` events have no `base_ref`, so PR base-branch protection applies only on `pull_request` and `merge_group`.
+- **Required in your own repository:** `.github/CODEOWNERS` in *this* repo protects only *this* repo. In your repo:
+  - Copy and customize `.github/CODEOWNERS` (replacing `@OWNER`) to cover `.github/CODEOWNERS`, `.github/workflows/`, `.crosscheck.json`, `grc-waivers.json`, any baseline file (`*baseline*.json`), and your privacy/subprocessor policies (`PRIVACY*.md`, `SUBPROCESSORS.md`, `SECURITY.md`).
+  - Turn on branch protection: **Require a status check to pass before merging** (select this job), **Require review from Code Owners**, and **Do not allow bypassing the above settings** (block admin bypass — `CODEOWNERS` alone only requests reviews).
+  - For live scratch-repo verification: use a **public organization repository** (personal repos lack merge queues, and private repos need GitHub Enterprise Cloud; keep the `merge_group` trigger so merge-queue checks report status) and open test PRs from a **second GitHub account** (GitHub blocks approving your own PR). Note that `push` events have no `base_ref`, so PR base-branch protection applies only on `pull_request` and `merge_group`.
 
 ```yaml
 name: grc-crosscheck
@@ -76,7 +79,7 @@ jobs:
 These two committed reports are smoke tests showing noise filtering and commit anchoring — **not** a precision/recall benchmark. A real evaluation requires 15–20 hand-labeled SaaS repositories with real policies (planned next).
 
 - **[`examples/benchmarks/langfuse/crosscheck.md`](examples/benchmarks/langfuse/crosscheck.md)** (`ee7f4624`, upstream commit; `--project-type=self_hosted --first-party=langfuse`):
-  - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns `11` providers into `INFO_SELF_HOSTED_OR_LIB` (`langfuse` is `FIRST_PARTY`, plus `39` unlisted `https://` `UNKNOWN_HOST` review URLs). The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
+  - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns `11` providers into `INFO_SELF_HOSTED_OR_LIB` (`langfuse` is `FIRST_PARTY`, plus `38` unlisted `https://` `UNKNOWN_HOST` review URLs). The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
   - Demonstrates path-scope split (`aws_bedrock` `2/0/7`, `huggingface` `1/0/1`, `sentry` `1/8/0` incl. CI lockfiles), `8` local inference refs isolated, and cross-border regions (`eu-central-1`, `eu-west-1`, `eu-west-2`, `us-east-1`, `us-east5`).
 - **[`examples/benchmarks/gemini-cli/crosscheck.md`](examples/benchmarks/gemini-cli/crosscheck.md)** (upstream `origin/main` commit `60f8082b`; `--project-type=library --first-party=google_ai`):
   - `google_ai` tagged **`FIRST_PARTY`** (`8/0/17`, including `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com`, and template-interpolated `${location}-aiplatform.googleapis.com`), `4` `DISCLOSED` docs/service hosts, `16` `UNKNOWN_HOST` URLs, `1` unscanned file `>1.5 MB`, and `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.

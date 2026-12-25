@@ -2,8 +2,8 @@
 
 > **Scope & Honest Boundary:** Flags **possible disclosure gaps** only — never formal legal compliance verdicts. Calling a host does **not** prove personal data is sent; regional endpoints matter for cross-border review (DPDP Sec.16 / GDPR Ch.V); zero-retention and no-training terms are contractual and cannot be proven from code.
 
-- **Project type:** `library` | **Target commit:** `60f8082b14ffa7f10b608270232f3f57b5abbec8` (`HEAD`) | **Tool commit:** `5bc07a7e6eb0967b85be0eeda0fadddf8b37b5b3`
-- **Generated (UTC):** `2026-12-25T16:12:44+00:00`
+- **Project type:** `library` | **Target commit:** `60f8082b14ffa7f10b608270232f3f57b5abbec8` (`HEAD`) | **Tool commit:** `b1aa1c1190dd6309be047ef15dce5d0724c47b7a`
+- **Generated (UTC):** `2026-12-25T16:21:45+00:00`
 - **Blocking gaps present:** `False` | **Require named:** `False` | **Baseline active:** `False`
 - **Policies loaded:** 2 | **Waivers:** `none` | **Local inference refs:** `1` | **Unscanned >1.5MB:** `1` | **Excluded dirs:** `none`
 - **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)
