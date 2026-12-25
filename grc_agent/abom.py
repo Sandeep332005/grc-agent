@@ -25,27 +25,104 @@ MODEL_ID_RE = re.compile(
     r"""(?i)\b(gpt-(?:4o|4\.1|4|5)(?:-[a-z0-9.]+)?|claude-(?:3(?:\.5|\.7)?|4(?:\.5)?|sonnet|opus|haiku)(?:-[a-z0-9.]+)?|gemini-(?:1\.5|2\.[05]|3)(?:-[a-z0-9.]+)?|llama[-_]?(?:3|4)(?:[._-][a-z0-9]+)*|mistral-(?:small|medium|large|nemo|7b)[a-z0-9.\-]*|deepseek-(?:r1|v3|chat|coder)[a-z0-9.\-]*|qwen(?:2\.5|3)(?:-[a-z0-9.]+)?)\b|['"](o[134](?:-(?:mini|preview|pro))?)['"]"""
 )
 
-# Direct AI provider APIs (incl. Azure OpenAI/Inference, Deepgram, ElevenLabs, AssemblyAI, Voyage, Cerebras, NVIDIA)
-EXTERNAL_AI_HOSTS_RE = re.compile(
-    r"""(?i)\b(api\.openai\.com|[a-z0-9-]+\.openai\.azure\.com|[a-z0-9-]+\.services\.ai\.azure\.com|models\.inference\.ai\.azure\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|(?:[a-z0-9.-]+)?aiplatform(?:\.[a-z0-9-]+)?\.googleapis\.com|vertexai\.googleapis\.com|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|api\.cohere\.(?:ai|com)|api\.groq\.com|api\.together\.xyz|api\.mistral\.ai|huggingface\.co|api\.fireworks\.ai|api\.perplexity\.ai|api\.deepseek\.com|api\.x\.ai|api\.replicate\.com|api\.deepgram\.com|api\.elevenlabs\.io|api\.assemblyai\.com|api\.voyageai\.com|api\.cerebras\.ai|integrate\.api\.nvidia\.com|build\.nvidia\.com)\b"""
+# Unambiguous O(N) hostname extractor (never quadratically backtracks on repeated '-' or '.')
+HOSTNAME_RE = re.compile(
+    r"""(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)(?![a-z0-9.-])"""
 )
+VERTEX_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z0-9-]+){0,2}\.googleapis\.com$")
+BEDROCK_HOST_RE = re.compile(r"^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$")
+SENTRY_HOST_RE = re.compile(r"^(?:o\d+\.)?ingest\.(?:[a-z0-9-]+\.)*sentry\.io$")
+ALPHA_TLD_RE = re.compile(r"^[a-z]{2,}$")
 
-# AI gateway / proxy routing hosts
-AI_PROXY_HOSTS_RE = re.compile(
-    r"""(?i)\b(openrouter\.ai|api\.portkey\.ai|oai\.helicone\.ai|api\.helicone\.ai|gateway\.ai\.cloudflare\.com|litellm\.ai|ai-gateway\.vercel\.sh)\b"""
-)
+# Direct AI provider APIs, gateways/proxies, and observability/telemetry sinks (single source of truth)
+EXACT_VENDOR_HOSTS: dict[str, tuple[str, str]] = {
+    "api.openai.com": ("openai", "ai_api"),
+    "models.inference.ai.azure.com": ("azure_ai_inference", "ai_api"),
+    "api.anthropic.com": ("anthropic", "ai_api"),
+    "generativelanguage.googleapis.com": ("google_ai", "ai_api"),
+    "aiplatform.googleapis.com": ("google_ai", "ai_api"),
+    "vertexai.googleapis.com": ("google_ai", "ai_api"),
+    "api.cohere.ai": ("cohere", "ai_api"),
+    "api.cohere.com": ("cohere", "ai_api"),
+    "api.groq.com": ("groq", "ai_api"),
+    "api.together.xyz": ("together", "ai_api"),
+    "api.mistral.ai": ("mistral", "ai_api"),
+    "huggingface.co": ("huggingface", "ai_api"),
+    "api.fireworks.ai": ("fireworks", "ai_api"),
+    "api.perplexity.ai": ("perplexity", "ai_api"),
+    "api.deepseek.com": ("deepseek", "ai_api"),
+    "api.x.ai": ("xai", "ai_api"),
+    "api.replicate.com": ("replicate", "ai_api"),
+    "api.deepgram.com": ("deepgram", "ai_api"),
+    "api.elevenlabs.io": ("elevenlabs", "ai_api"),
+    "api.assemblyai.com": ("assemblyai", "ai_api"),
+    "api.voyageai.com": ("voyage", "ai_api"),
+    "api.cerebras.ai": ("cerebras", "ai_api"),
+    "integrate.api.nvidia.com": ("nvidia", "ai_api"),
+    "build.nvidia.com": ("nvidia", "ai_api"),
+    "openrouter.ai": ("openrouter", "ai_proxy"),
+    "api.portkey.ai": ("portkey", "ai_proxy"),
+    "oai.helicone.ai": ("helicone", "ai_proxy"),
+    "api.helicone.ai": ("helicone", "ai_proxy"),
+    "gateway.ai.cloudflare.com": ("cloudflare_ai_gw", "ai_proxy"),
+    "litellm.ai": ("litellm", "ai_proxy"),
+    "ai-gateway.vercel.sh": ("vercel_ai_gw", "ai_proxy"),
+    "cloud.langfuse.com": ("langfuse", "telemetry"),
+    "us.cloud.langfuse.com": ("langfuse", "telemetry"),
+    "eu.cloud.langfuse.com": ("langfuse", "telemetry"),
+    "api.smith.langchain.com": ("langsmith", "telemetry"),
+    "api.braintrust.dev": ("braintrust", "telemetry"),
+    "sentry.io": ("sentry", "telemetry"),
+    "ingest.sentry.io": ("sentry", "telemetry"),
+    "posthog.com": ("posthog", "telemetry"),
+    "app.posthog.com": ("posthog", "telemetry"),
+    "us.i.posthog.com": ("posthog", "telemetry"),
+    "eu.i.posthog.com": ("posthog", "telemetry"),
+    "api.segment.io": ("segment", "telemetry"),
+    "api.mixpanel.com": ("mixpanel", "telemetry"),
+    "api.amplitude.com": ("amplitude", "telemetry"),
+    "datadoghq.com": ("datadog", "telemetry"),
+    "http-intake.logs.datadoghq.com": ("datadog", "telemetry"),
+}
 
-# AI observability & product telemetry sinks
-TELEMETRY_HOSTS_RE = re.compile(
-    r"""(?i)\b(cloud\.langfuse\.com|us\.cloud\.langfuse\.com|eu\.cloud\.langfuse\.com|api\.smith\.langchain\.com|api\.braintrust\.dev|ingest\.sentry\.io|o\d+\.ingest\.[a-z0-9-]*sentry\.io|sentry\.io|us\.i\.posthog\.com|eu\.i\.posthog\.com|app\.posthog\.com|posthog\.com|api\.segment\.io|api\.mixpanel\.com|api\.amplitude\.com|http-intake\.logs\.datadoghq\.com|datadoghq\.com)\b"""
-)
+_CAT_TO_META = {
+    "ai_api": "external_ai_api",
+    "ai_proxy": "ai_proxy_gateway",
+    "telemetry": "telemetry_sink",
+}
+
+
+def _is_valid_hostname(h: str) -> bool:
+    if len(h) > 253 or h.endswith("-") or "-." in h:
+        return False
+    return all(1 <= len(lbl) <= 63 and not lbl.endswith("-") for lbl in h.split("."))
+
+
+def classify_host(host: str) -> tuple[str, str] | None:
+    """Return `(vendor_id, category)` for a known AI/proxy/telemetry host, else `None`."""
+    h = host.lower().strip()
+    if len(h) > 253:
+        return None
+    direct = EXACT_VENDOR_HOSTS.get(h)
+    if direct is not None:
+        return direct
+    if h.endswith(".openai.azure.com") and len(h) > len(".openai.azure.com"):
+        return ("azure_openai", "ai_api")
+    if h.endswith(".services.ai.azure.com") and len(h) > len(".services.ai.azure.com"):
+        return ("azure_ai_inference", "ai_api")
+    if VERTEX_HOST_RE.fullmatch(h):
+        return ("google_ai", "ai_api")
+    if BEDROCK_HOST_RE.fullmatch(h):
+        return ("aws_bedrock", "ai_api")
+    if SENTRY_HOST_RE.fullmatch(h):
+        return ("sentry", "telemetry")
+    return None
+
 
 # Local / self-hosted inference markers (never treated as external subprocessors)
 LOCAL_INFERENCE_RE = re.compile(
     r"""(?i)\b(localhost:11434|127\.0\.0\.1:11434|ollama\.serve|http://localhost:\d+/v1|http://127\.0\.0\.1:\d+/v1|vllm(?:\.entrypoints)?|host\.docker\.internal:11434)\b"""
 )
-
-GENERIC_HTTPS_HOST_RE = re.compile(r"""(?i)https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})+\.[a-z]{2,})""")
 IGNORED_GENERIC_HOSTS = {
     "github.com", "raw.githubusercontent.com", "gist.github.com", "npmjs.org", "registry.npmjs.org",
     "pypi.org", "files.pythonhosted.org", "docs.python.org", "json-schema.org", "json.schemastore.org",
@@ -230,29 +307,37 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             local_inference.append({"marker": lm.group(1).lower(), "file": rel, "line": ln, "sha256": get_hash()})
             all_caps.add("local_inference")
 
-        known_on_line: set[tuple[str, int]] = set()
-        for category, pat, target_map, cap_name in (
-            ("ai_api", EXTERNAL_AI_HOSTS_RE, external_hosts, "external_ai_api"),
-            ("ai_proxy", AI_PROXY_HOSTS_RE, proxy_hosts, "ai_proxy_gateway"),
-            ("telemetry", TELEMETRY_HOSTS_RE, telemetry_hosts, "telemetry_sink"),
-        ):
-            for m in pat.finditer(txt):
-                host = m.group(1).lower()
+        for m in HOSTNAME_RE.finditer(txt):
+            raw_host = m.group(1)
+            if len(raw_host) > 253:
+                continue
+            host = raw_host.lower()
+            if not _is_valid_hostname(host):
+                continue
+
+            cls = classify_host(host)
+            if cls is not None:
+                _, category = cls
                 ln = _line_of(txt, m.start())
                 line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
                 region = _extract_region(host) or _extract_region(line_txt)
                 line_sha = hashlib.sha256(line_txt.encode("utf-8")).hexdigest()
 
-                refs = target_map.setdefault(host, [])
-                if rel not in refs:
-                    refs.append(rel)
-                all_caps.add(cap_name)
-                if category == "ai_proxy":
+                if category == "ai_api":
+                    target_map = external_hosts
+                elif category == "ai_proxy":
+                    target_map = proxy_hosts
                     external_hosts.setdefault(host, [])
                     if rel not in external_hosts[host]:
                         external_hosts[host].append(rel)
+                else:
+                    target_map = telemetry_hosts
 
-                known_on_line.add((host, ln))
+                refs = target_map.setdefault(host, [])
+                if rel not in refs:
+                    refs.append(rel)
+                all_caps.add(_CAT_TO_META[category])
+
                 occ_key = (host, rel, ln)
                 if occ_key not in seen_occ:
                     seen_occ.add(occ_key)
@@ -268,36 +353,40 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
                         "confidence": "high",
                         "region": region,
                     })
+                continue
 
-        # Flag unlisted external HTTPS API/endpoint URLs in runtime code as unknown_host for review
-        if path_scope == "runtime" and (ext in CODE_EXTS or is_env_like_file(name_l)):
-            for m in GENERIC_HTTPS_HOST_RE.finditer(txt):
-                uhost = m.group(1).lower()
-                ln = _line_of(txt, m.start())
-                if (uhost, ln) in known_on_line or uhost in IGNORED_GENERIC_HOSTS or uhost.endswith(IGNORED_HOST_TLDS):
-                    continue
-                if uhost.startswith(("docs.", "developer.", "developers.", "schemas.")) or any(uhost.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
-                    continue
-                line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
-                if line_txt.lstrip().startswith(("#", "//", "*")):
-                    continue
-                unknown_hosts.setdefault(uhost, [])
-                if rel not in unknown_hosts[uhost]:
-                    unknown_hosts[uhost].append(rel)
-                occ_key = (uhost, rel, ln)
-                if occ_key not in seen_occ:
-                    seen_occ.add(occ_key)
-                    host_occurrences.append({
-                        "host": uhost,
-                        "category": "unknown_host",
-                        "file": rel,
-                        "line": ln,
-                        "sha256": get_hash(),
-                        "line_sha256": hashlib.sha256(line_txt.encode("utf-8")).hexdigest(),
-                        "scope": path_scope,
-                        "confidence": "low",
-                        "region": _extract_region(uhost),
-                    })
+            # Flag unlisted external HTTPS API/endpoint URLs in runtime code as unknown_host for review
+            if not (path_scope == "runtime" and (ext in CODE_EXTS or is_env_like_file(name_l))):
+                continue
+            if txt[max(0, m.start() - 8):m.start()].lower() != "https://":
+                continue
+            if not ALPHA_TLD_RE.match(host.rsplit(".", 1)[-1]):
+                continue
+            if host in IGNORED_GENERIC_HOSTS or host.endswith(IGNORED_HOST_TLDS):
+                continue
+            if host.startswith(("docs.", "developer.", "developers.", "schemas.")) or any(host.endswith("." + ig) for ig in IGNORED_GENERIC_HOSTS):
+                continue
+            ln = _line_of(txt, m.start())
+            line_txt = lines[ln - 1].strip() if 0 <= ln - 1 < len(lines) else ""
+            if line_txt.lstrip().startswith(("#", "//", "*")):
+                continue
+            unknown_hosts.setdefault(host, [])
+            if rel not in unknown_hosts[host]:
+                unknown_hosts[host].append(rel)
+            occ_key = (host, rel, ln)
+            if occ_key not in seen_occ:
+                seen_occ.add(occ_key)
+                host_occurrences.append({
+                    "host": host,
+                    "category": "unknown_host",
+                    "file": rel,
+                    "line": ln,
+                    "sha256": get_hash(),
+                    "line_sha256": hashlib.sha256(line_txt.encode("utf-8")).hexdigest(),
+                    "scope": path_scope,
+                    "confidence": "low",
+                    "region": _extract_region(host),
+                })
 
         if ("mcp" in lower or ".claude/" in lower) and ext == ".json":
             try:

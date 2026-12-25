@@ -101,7 +101,12 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
+    repo_r = repo.resolve()
+    if not repo_r.is_dir():
+        raise FileNotFoundError(f"Repository path not found: {repo}")
     out_dir = Path(args.out).resolve()
+    if out_dir == repo_r or out_dir in repo_r.parents:
+        raise ValueError(f"Output directory '{out_dir}' cannot be or contain repository '{repo_r}'.")
     out_dir.mkdir(parents=True, exist_ok=True)
     ex_dirs = {out_dir}
     ev = collect_evidence(

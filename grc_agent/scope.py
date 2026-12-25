@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -139,13 +140,12 @@ JS_DYN_IMPORT_RE = re.compile(
 )
 # Kotlin / C# / Go / Rust imports
 MULTI_LANG_IMPORT_RE = re.compile(
-    rf"""^\s*(?:use\s+|using\s+|import\s+|"[^"]*?)({_ALT})(?:[:./"'\s;]|$)""",
-    re.M,
+    rf"""(?im)^[ \t]*(?:use|using|import)[ \t]+(?:[a-z0-9_]+\.)*?({_ALT})(?:[:./"'\s;]|$)|^[ \t]*"[^"\n]*?({_ALT})(?:[:./"'\s;]|$)""",
 )
 MANIFEST_DEP_RE = re.compile(
-    rf"""(?im)(?:^\s*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
+    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
 )
-BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent)?\b")
+BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent(?:-runtime)?)?\b")
 
 
 def is_env_like_file(name_l: str) -> bool:
@@ -228,18 +228,36 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
                 continue
             if line.lstrip().startswith("#"):
                 continue
-            found.add(_normalize_ai_name(m.group(1)))
+            norm = _normalize_ai_name(m.group(1))
+            if norm == "boto3":
+                # boto3 alone in requirements.txt/pyproject.toml is generic AWS (e.g. S3); detect Bedrock in code
+                continue
+            found.add(norm)
         return found
 
     if ext in {".py", ".ipynb"}:
-        for m in PY_FROM_RE.finditer(txt):
+        py_txt = txt
+        if ext == ".ipynb":
+            try:
+                nb = json.loads(txt)
+                if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
+                    cells = [
+                        "".join(c.get("source", [])) if isinstance(c.get("source"), list) else str(c.get("source", ""))
+                        for c in nb["cells"]
+                        if isinstance(c, dict) and c.get("cell_type") == "code"
+                    ]
+                    if cells:
+                        py_txt = "\n".join(cells)
+            except (ValueError, TypeError):
+                pass
+        for m in PY_FROM_RE.finditer(py_txt):
             found.add(_normalize_ai_name(m.group(1)))
-        if PY_FROM_GOOGLE_GENAI_RE.search(txt):
+        if PY_FROM_GOOGLE_GENAI_RE.search(py_txt):
             found.add("google.genai")
-        for m in PY_IMPORT_LINE_RE.finditer(txt):
+        for m in PY_IMPORT_LINE_RE.finditer(py_txt):
             for tok in PY_PKG_TOK_RE.finditer(m.group(1)):
                 found.add(_normalize_ai_name(tok.group(1)))
-        if "boto3" in found and not BEDROCK_HINT_RE.search(txt):
+        if "boto3" in found and not BEDROCK_HINT_RE.search(py_txt):
             # Generic boto3 (S3/SQS/DynamoDB) without Bedrock reference is not an AI Bedrock client
             found.discard("boto3")
     elif ext in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte"}:
@@ -249,7 +267,9 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             found.add(_normalize_ai_name(m.group(1)))
     elif ext in {".go", ".rs", ".java", ".kt", ".kts", ".cs"}:
         for m in MULTI_LANG_IMPORT_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1)))
+            raw_pkg = m.group(1) or m.group(2)
+            if raw_pkg:
+                found.add(_normalize_ai_name(raw_pkg))
     return found
 
 
@@ -344,8 +364,11 @@ def iter_repo_files(
     repo = repo.resolve()
     excluded_prefixes_list: list[str] = []
     for ex in exclude_dirs or set():
+        ex_r = ex.resolve()
+        if ex_r == repo or ex_r in repo.parents:
+            raise ValueError(f"Excluded directory '{ex_r}' cannot be or contain repository '{repo}'.")
         try:
-            rel_ex = ex.resolve().relative_to(repo).as_posix()
+            rel_ex = ex_r.relative_to(repo).as_posix()
             if rel_ex and rel_ex != ".":
                 excluded_prefixes_list.append(rel_ex.rstrip("/"))
         except ValueError:

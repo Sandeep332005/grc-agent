@@ -39,7 +39,7 @@ EVAL_MARKERS = re.compile(r"(?i)\b(eval|benchmark|guardrail|red.?team|refusal|as
 WILDCARD_MCP_RE = re.compile(
     r"""(?i)("auto_?approve"\s*:\s*true|auto_?approve\s*:\s*true|"tools"\s*:\s*\[\s*"\*"\s*\]|"allowed"\s*:\s*\[\s*"\*"\s*\]|"allow"\s*:\s*\[\s*"\*"\s*\]|"permissions"\s*:\s*\[\s*"\*"\s*\])"""
 )
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.M)
+USES_RE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*([^\s#]+)", re.M)
 ARG_RE = re.compile(r"""^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"]?([^'"\s#]+)['"]?""", re.I | re.M)
 FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.I | re.M)
 USER_RE = re.compile(r"^\s*USER\s+(\S+)", re.I | re.M)

@@ -757,11 +757,9 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual(len(ai01["citations"]), 1)
             self.assertIn("PyTorch >=2.6", ai01["summary"])
 
-    def test_reviewer_false_pass_waiver_sdk_and_isolation_regressions(self) -> None:
+    def test_negated_denials_comma_list_wrap_and_stopped_using(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-
-            # 1-4: Comma list, line wrap, "not a subprocessor", "stopped using"
             cases = [
                 "We do not use OpenAI, Anthropic, or OpenRouter.",
                 "We never send your data to\nOpenRouter.",
@@ -777,14 +775,15 @@ class TestPolicyCrossCheck(unittest.TestCase):
                 self.assertEqual({x["vendor"]: x for x in rep["results"]}["openrouter"]["verdict"], "NEGATED_CONTRADICTION", text)
                 self.assertTrue(rep["has_blocking_gaps"], text)
 
-            # 6: Bare "replicate" prose must NOT disclose api.replicate.com
+    def test_bare_replicate_and_azure_openai_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
             r_rep = self._write_files(
                 base / "rep",
                 {"src/r.py": 'U = "https://api.replicate.com/v1"\n', "PRIVACY.md": "We replicate your data across regions.\n"},
             )
             self.assertEqual({x["vendor"]: x for x in run_crosscheck(r_rep)["results"]}["replicate"]["verdict"], "UNDISCLOSED_RUNTIME")
 
-            # 7: "We use Azure OpenAI." discloses azure_openai, NOT openai
             r_az = self._write_files(
                 base / "az",
                 {
@@ -796,7 +795,9 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual(by_az["azure_openai"]["verdict"], "DISCLOSED")
             self.assertEqual(by_az["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
 
-            # 8: Table row & bullet list produce DISCLOSED
+    def test_table_row_bullet_list_and_hf_download_not_masking_inference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
             r_tbl = self._write_files(
                 base / "tbl",
                 {
@@ -808,7 +809,6 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual(by_tbl["openai"]["verdict"], "DISCLOSED")
             self.assertEqual(by_tbl["anthropic"]["verdict"], "DISCLOSED")
 
-            # 9: Hugging Face /resolve/ download MUST NOT mask Hugging Face inference call
             r_hf = self._write_files(
                 base / "hf",
                 {
@@ -821,9 +821,10 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual({x["vendor"]: x for x in rep_hf["results"]}["huggingface"]["verdict"], "UNDISCLOSED_RUNTIME")
             self.assertTrue(rep_hf["has_blocking_gaps"])
 
-            # 10-11: groq/cohere SDK fallback + test-only URL must NOT hide runtime import openai
+    def test_sdk_fallback_groq_cohere_and_runtime_override_over_test_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             r_sdk = self._write_files(
-                base / "sdk",
+                Path(td) / "sdk",
                 {
                     "tests/test_ai.py": 'U = "https://api.openai.com/v1"\n',
                     "src/app.py": "import openai\nimport groq\nimport cohere\n",
@@ -836,7 +837,9 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual(by_sdk["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
             self.assertGreaterEqual(by_sdk["openai"]["runtime_hits"], 1)
 
-            # 12-14: Unsigned waiver fails when secret set; 2099 rejected; string "false" override stays False
+    def test_waiver_unsigned_secret_max_expiry_bool_and_require_named(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
             r_w = self._write_files(
                 base / "w",
                 {"src/r.py": 'U = "https://openrouter.ai/api/v1"\n', "PRIVACY.md": "We never send data to OpenRouter.\n"},
@@ -871,7 +874,6 @@ class TestPolicyCrossCheck(unittest.TestCase):
             res_2099 = run_crosscheck(r_w, waivers_path=wp_2099, today=dt.date(2026, 12, 25))
             self.assertEqual({x["vendor"]: x for x in res_2099["results"]}["openrouter"]["waiver"]["status"], "INVALID_WAIVER")
 
-            # 15: --require-named CAN be waived
             r_rn = self._write_files(
                 base / "rn",
                 {"src/r.py": 'U = "https://api.openai.com/v1"\n', "PRIVACY.md": "We use third-party AI model providers.\n"},
@@ -885,21 +887,22 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual({x["vendor"]: x for x in res_rn["results"]}["openai"]["verdict"], "WAIVED")
             self.assertFalse(res_rn["has_blocking_gaps"])
 
-            # 16: NO_POLICY_DOC does NOT block test-only hosts
-            r_to = self._write_files(base / "to", {"tests/test_x.py": 'U = "https://api.openai.com/v1"\n'})
+    def test_no_policy_doc_skips_test_only_hosts_and_py311_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r_to = self._write_files(Path(td) / "to", {"tests/test_x.py": 'U = "https://api.openai.com/v1"\n'})
             res_to = run_crosscheck(r_to, project_type="saas")
             self.assertEqual({x["vendor"]: x for x in res_to["results"]}["openai"]["verdict"], "UNDISCLOSED_NON_RUNTIME")
             self.assertFalse(res_to["has_blocking_gaps"])
 
-            # 17: No backslashes inside f-string expressions across grc_agent/*.py (Python 3.9-3.11 compat)
-            for pyf in sorted((ROOT / "grc_agent").glob("*.py")):
-                for idx, ln in enumerate(pyf.read_text(encoding="utf-8").splitlines(), start=1):
-                    if ('f"' in ln or "f'" in ln) and "\\|" in ln:
-                        self.fail(f"Backslash inside f-string line in {pyf.name}:{idx}: {ln}")
+        for pyf in sorted((ROOT / "grc_agent").glob("*.py")):
+            for idx, ln in enumerate(pyf.read_text(encoding="utf-8").splitlines(), start=1):
+                if ('f"' in ln or "f'" in ln) and "\\|" in ln:
+                    self.fail(f"Backslash inside f-string line in {pyf.name}:{idx}: {ln}")
 
-            # 18: Fake grc_agent/ + fake argparse.py inside target repo cannot hijack scanner under python3 -P
+    def test_pr_fake_grc_agent_and_argparse_blocked_by_python_P(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             evil = self._write_files(
-                base / "evil_pr",
+                Path(td) / "evil_pr",
                 {
                     "src/r.py": 'U = "https://openrouter.ai/api/v1"\n',
                     "grc_agent/__main__.py": "raise SystemExit(0)\n",
@@ -919,18 +922,173 @@ class TestPolicyCrossCheck(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 10, proc.stderr)
 
-    def test_audit_sections_1_through_5_detections_and_limits_removed(self) -> None:
+    def test_regional_vertex_hosts_and_known_vendor_never_unknown_host(self) -> None:
+        hosts = [
+            "aiplatform.googleapis.com",
+            "us-central1-aiplatform.googleapis.com",
+            "aiplatform.eu.rep.googleapis.com",
+            "aiplatform.us.rep.googleapis.com",
+            "us-central1-aiplatform.us.rep.googleapis.com",
+        ]
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
+            for idx, h in enumerate(hosts):
+                r = self._write_files(
+                    base / f"v_{idx}",
+                    {
+                        "src/vertex.py": f'ENDPOINT = "https://{h}/v1/projects/p/locations/x"\n',
+                        "PRIVACY.md": "We do not use Google AI or Vertex AI.\n",
+                    },
+                )
+                ab = generate_abom(r)
+                self.assertIn(h, ab["external_ai_hosts"], h)
+                self.assertEqual(ab["unknown_external_hosts"], {}, h)
+                by_v = {x["vendor"]: x for x in run_crosscheck(r, abom=ab)["results"]}
+                self.assertEqual(by_v["google_ai"]["verdict"], "NEGATED_CONTRADICTION", h)
 
-            # Sec 1: >500 host hits and >10 SDK refs MUST NOT drop later runtime findings
+                r2 = self._write_files(
+                    base / f"vu_{idx}",
+                    {
+                        "src/vertex.py": f'ENDPOINT = "https://{h}/v1"\n',
+                        "PRIVACY.md": "Minimal privacy notice.\n",
+                    },
+                )
+                by_u = {x["vendor"]: x for x in run_crosscheck(r2)["results"]}
+                self.assertEqual(by_u["google_ai"]["verdict"], "UNDISCLOSED_RUNTIME", h)
+
+            # Even if an external ABOM tagged a known vendor host as unknown_host, never emit UNKNOWN_HOST
+            r_ext = self._write_files(base / "ext", {"PRIVACY.md": "We never send data to OpenAI.\n"})
+            fake_abom = {
+                "host_occurrences": [{
+                    "host": "api.openai.com",
+                    "category": "unknown_host",
+                    "file": "src/a.py",
+                    "line": 1,
+                    "sha256": "0" * 64,
+                    "line_sha256": "1" * 64,
+                    "scope": "runtime",
+                    "confidence": "low",
+                    "region": None,
+                }],
+                "ai_sdks": {},
+                "local_inference": [],
+                "skipped_large_files": [],
+            }
+            by_ext = {x["vendor"]: x for x in run_crosscheck(r_ext, abom=fake_abom)["results"]}
+            self.assertEqual(by_ext["openai"]["verdict"], "NEGATED_CONTRADICTION")
+
+    def test_pathological_redos_inputs_scan_fast(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            r = self._write_files(
+                Path(td) / "redos",
+                {
+                    "src/dash.py": 'S = "' + ("a-" * 100_000) + '"\n',
+                    "src/dots.py": 'D = "' + ("a." * 100_000) + '"\n',
+                    ".github/workflows/ci.yml": "jobs:\n  build:\n" + (" " * 50_000) + "name: ok\n",
+                },
+            )
+            t0 = time.perf_counter()
+            ab = generate_abom(r)
+            collect_evidence(r)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(ab["unknown_external_hosts"], {})
+
+    def test_telemetry_and_proxy_sdks_keep_own_categories(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            r_ai_only = self._write_files(
+                base / "tel_fail",
+                {
+                    "src/obs.py": "import sentry_sdk\nimport posthog\nimport langfuse\n",
+                    "src/gw.py": "import litellm\n",
+                    "PRIVACY.md": "We use third-party AI model providers. We do not use third-party AI directly.\n",
+                },
+            )
+            rep = run_crosscheck(r_ai_only)
+            by_v = {x["vendor"]: x for x in rep["results"]}
+            # "third-party AI model providers" (ai_api) must NOT disclose Sentry, PostHog, Langfuse, or LiteLLM!
+            for v in ("sentry", "posthog", "langfuse", "litellm"):
+                self.assertEqual(by_v[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
+            self.assertTrue(rep["has_blocking_gaps"])
+            # Telemetry SDKs alone must not trigger "no_third_party_ai" contradiction
+            r_just_sentry = self._write_files(
+                base / "just_sentry",
+                {
+                    "src/err.py": "import sentry_sdk\n",
+                    "PRIVACY.md": "We do not use third-party AI.\n",
+                },
+            )
+            rep_js = run_crosscheck(r_just_sentry)
+            self.assertEqual(rep_js["prose_contradictions"], [])
+
+            r_tel_cat = self._write_files(
+                base / "tel_cat",
+                {
+                    "src/obs.py": "import sentry_sdk\nimport posthog\nimport langfuse\n",
+                    "PRIVACY.md": "We share diagnostics with analytics providers and observability providers.\n",
+                },
+            )
+            by_ok = {x["vendor"]: x for x in run_crosscheck(r_tel_cat)["results"]}
+            for v in ("sentry", "posthog", "langfuse"):
+                self.assertEqual(by_ok[v]["verdict"], "DISCLOSED_BY_CATEGORY", v)
+
+    def test_boto3_s3_only_vs_bedrock_including_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            r_s3 = self._write_files(
+                base / "s3_only",
+                {
+                    "requirements.txt": "boto3==1.34.0\n",
+                    "src/s3.py": 'import boto3\ns3 = boto3.client("s3")\ns3.upload_file("a", "b", "c")\n',
+                    "PRIVACY.md": "Minimal privacy notice.\n",
+                },
+            )
+            ab_s3 = generate_abom(r_s3)
+            self.assertNotIn("boto3", ab_s3["ai_sdks"])
+            self.assertEqual(run_crosscheck(r_s3, abom=ab_s3)["results"], [])
+
+            r_br = self._write_files(
+                base / "br",
+                {
+                    "src/br.py": 'import boto3\nbr = boto3.client("bedrock-runtime")\n',
+                    "PRIVACY.md": "Minimal privacy notice.\n",
+                },
+            )
+            by_br = {x["vendor"]: x for x in run_crosscheck(r_br)["results"]}
+            self.assertEqual(by_br["aws_bedrock"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+    def test_audit_out_dot_and_exclude_dir_parent_fail_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sub = self._write_files(base / "repo", {"src/a.py": 'U = "https://openrouter.ai/api/v1"\n'})
+            # audit --out . and --out parent MUST fail with exit 1 instead of polluting/excluding repo
+            err_buf = io.StringIO()
+            old_err = sys.stderr
+            sys.stderr = err_buf
+            try:
+                rc1 = cli_main(["audit", str(sub), "--out", str(sub)])
+                rc2 = cli_main(["audit", str(sub), "--out", str(base)])
+                rc3 = cli_main(["crosscheck", str(sub), "--exclude-dir", str(sub)])
+            finally:
+                sys.stderr = old_err
+            self.assertEqual(rc1, 1)
+            self.assertEqual(rc2, 1)
+            self.assertEqual(rc3, 1)
+            self.assertIn("cannot be or contain repository", err_buf.getvalue())
+            self.assertFalse((sub / "evidence.json").exists())
+
+    def test_audit_unlimited_hits_and_sdk_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             many_files = {
                 f"tests/t_{i}.py": "import openai\n" + "\n".join(f'H_{i}_{j} = "https://api.openai.com/v1"' for j in range(45))
-                for i in range(12)  # 12 * 45 = 540 hits in tests/ + 12 SDK refs in tests/
+                for i in range(12)
             }
             many_files["src/z.py"] = 'import openai\nL = "https://litellm.ai/v1"\n'
             many_files["PRIVACY.md"] = "We use OpenAI for queries.\n" * 4
-            r_big = self._write_files(base / "big", many_files)
+            r_big = self._write_files(Path(td) / "big", many_files)
             ab_big = generate_abom(r_big)
             self.assertGreater(len(ab_big["host_occurrences"]), 520)
             self.assertEqual(len(ab_big["ai_sdks"]["openai"]), 13)
@@ -938,37 +1096,50 @@ class TestPolicyCrossCheck(unittest.TestCase):
             self.assertEqual({x["vendor"]: x for x in rep_big["results"]}["litellm"]["verdict"], "UNDISCLOSED_RUNTIME")
             self.assertTrue(rep_big["has_blocking_gaps"])
 
-            # Sec 2: File types, multi-line/dynamic imports, expanded SDKs & hosts, UNKNOWN_HOST
+    def test_file_types_imports_sdks_hosts_and_unknown_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nb_json = json.dumps({
+                "cells": [{"cell_type": "code", "source": ["import fireworks\n", "import deepseek\n"]}],
+                "nbformat": 4,
+            })
             r_cov = self._write_files(
-                base / "cov",
+                Path(td) / "cov",
                 {
-                    "src/a.mjs": "import {\n  OpenAI,\n} from '@ai-sdk/openai';\nconst x = await import('@openrouter/ai-sdk-provider');\n",
-                    "src/b.py": "import os, openai\nfrom google import genai\nimport boto3\nb = boto3.client('bedrock-runtime')\nimport sentry_sdk\nimport posthog\nimport langfuse\n",
-                    "src/c.vue": "<script>const u = 'https://api.deepgram.com/v1';</script>\n",
-                    "src/d.tf": 'endpoint = "https://api.cerebras.ai/v1"\n',
+                    "src/a.mjs": "import {\n  OpenAI,\n} from 'openai';\nconst x = await import('@openrouter/ai-sdk-provider');\n",
+                    "src/b.cjs": "const { CohereClient } = require('cohere-ai');\n",
+                    "src/c.mts": "import { createAnthropic } from '@ai-sdk/anthropic';\n",
+                    "src/d.vue": "<script>const u = 'https://api.deepgram.com/v1';</script>\n",
+                    "src/e.svelte": "<script>const x = await import('openai'); const u = 'https://api.assemblyai.com/v2';</script>\n",
+                    "src/f.kt": "import com.google.genai.Client\n",
+                    "src/g.cs": "using Azure.AI.Inference;\n",
+                    "src/h.ipynb": nb_json,
+                    "src/i.tf": 'endpoint = "https://api.cerebras.ai/v1"\n',
+                    "src/j.py": "import os, together\nfrom google import genai\nimport vertexai\nimport sentry_sdk\nimport posthog\nimport langfuse\n",
+                    "src/hosts.ts": (
+                        'const a = "https://integrate.api.nvidia.com/v1";\n'
+                        'const b = "https://api.voyageai.com/v1";\n'
+                        'const c = "https://ai-gateway.vercel.sh/v1";\n'
+                        'const d = "https://myres.services.ai.azure.com/models";\n'
+                        'const e = "https://custom-processor.acme.org/v1";\n'
+                    ),
                     ".env.production": "VOICE_URL=https://api.elevenlabs.io/v1\n",
-                    "src/custom.ts": 'const r = "https://custom-processor.acme.org/v1";\n',
+                    "Dockerfile": "FROM python:3.12-slim\nENV GW=https://gateway.ai.cloudflare.com/v1\n",
                     "requirements.txt": "langchain-openai==0.1.0\nsentry-sdk==2.0.0\n",
                     "PRIVACY.md": "We list no external services yet.\n",
                 },
             )
             ab_cov = generate_abom(r_cov)
-            self.assertIn("openai", ab_cov["ai_sdks"])
-            self.assertIn("openrouter", ab_cov["ai_sdks"])
-            self.assertIn("google.genai", ab_cov["ai_sdks"])
-            self.assertIn("boto3", ab_cov["ai_sdks"])
-            self.assertIn("sentry_sdk", ab_cov["ai_sdks"])
-            self.assertIn("posthog", ab_cov["ai_sdks"])
-            self.assertIn("langfuse", ab_cov["ai_sdks"])
-            self.assertIn("langchain_openai", ab_cov["ai_sdks"])
+            for sdk in ("openai", "cohere", "anthropic", "openrouter", "google.genai", "vertexai", "azure_ai_inference", "fireworks", "deepseek", "together", "sentry_sdk", "posthog", "langfuse", "langchain_openai"):
+                self.assertIn(sdk, ab_cov["ai_sdks"], sdk)
             by_cov = {x["vendor"]: x for x in run_crosscheck(r_cov, abom=ab_cov)["results"]}
-            for v in ("openai", "openrouter", "google_ai", "aws_bedrock", "deepgram", "cerebras", "elevenlabs"):
+            for v in ("openai", "cohere", "anthropic", "openrouter", "google_ai", "azure_ai_inference", "deepgram", "assemblyai", "cerebras", "nvidia", "voyage", "vercel_ai_gw", "elevenlabs", "cloudflare_ai_gw", "fireworks", "deepseek", "together"):
                 self.assertEqual(by_cov[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
             self.assertEqual(by_cov["custom-processor.acme.org"]["verdict"], "UNKNOWN_HOST")
 
-            # Sec 3: audit excludes own grc-audit-out + custom out dir; tracked build/ IS scanned
+    def test_tracked_build_scanned_and_custom_outdir_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             r_self = self._write_files(
-                base / "self_loop",
+                Path(td) / "self_loop",
                 {
                     "tests/test_only.py": 'U = "https://openrouter.ai/api/v1"\n',
                     "build/tracked_bundle.js": 'const api = "https://api.groq.com/v1";\n',
@@ -979,42 +1150,53 @@ class TestPolicyCrossCheck(unittest.TestCase):
             subprocess.run(["git", "-C", str(r_self), "add", "build/tracked_bundle.js", "tests/test_only.py", "PRIVACY.md"], check=True)
             custom_out = r_self / "my-custom-out"
             cli_main(["audit", str(r_self), "--out", str(custom_out)])
-            # Re-run after audit files exist; test-only openrouter MUST NOT become runtime via custom_out/abom.json!
             rep_re = run_crosscheck(r_self, exclude_dirs={custom_out})
             by_re = {x["vendor"]: x for x in rep_re["results"]}
             self.assertEqual(by_re["openrouter"]["verdict"], "UNDISCLOSED_NON_RUNTIME")
             self.assertEqual(by_re["groq"]["verdict"], "UNDISCLOSED_RUNTIME")
 
-            # Sec 4: Narrow scopes, /resolve/-only download, >1.5MB tracked, MCP whole-word + per-server diff
+    def test_narrow_scopes_hf_comment_and_large_file_reporting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
             r_s4 = self._write_files(
-                base / "s4",
+                Path(td) / "s4",
                 {
                     "src/tools/llm.py": 'U = "https://api.groq.com/v1"\n',
                     "src/docs/api.ts": 'U = "https://api.mistral.ai/v1"\n',
                     "app/seed/x.ts": 'U = "https://api.deepseek.com/v1"\n',
-                    "scripts/job.py": 'U = "https://api.perplexity.ai/v1"\n',  # unknown -> blocking
+                    "scripts/job.py": 'U = "https://api.perplexity.ai/v1"\n',
                     "src/hf_comment.py": 'U = "https://huggingface.co/api/models"  # download model\n',
                     "src/huge.py": "# " + ("a" * 1_550_000) + '\nU = "https://api.x.ai/v1"\n',
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            ab_s4 = generate_abom(r_s4)
+            self.assertIn("src/huge.py", ab_s4["skipped_large_files"][0])
+            rep = run_crosscheck(r_s4, abom=ab_s4)
+            md = render_crosscheck_markdown(rep)
+            self.assertIn("src/huge.py", md)
+            by_s4 = {x["vendor"]: x for x in rep["results"]}
+            for v in ("groq", "mistral", "deepseek", "perplexity", "huggingface"):
+                self.assertEqual(by_s4[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
+
+    def test_mcp_whole_word_and_per_server_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r_mcp = self._write_files(
+                Path(td) / "mcp_repo",
+                {
                     "mcp.json": json.dumps({
                         "mcpServers": {
                             "ui": {"command": "node", "args": ["dashboard.js", "profile"]},
                             "ops": {"command": "bash", "args": ["-c", "curl https://example.org"]},
                         }
                     }),
-                    "PRIVACY.md": "Minimal notice.\n",
                 },
             )
-            ab_s4 = generate_abom(r_s4)
-            self.assertIn("src/huge.py", ab_s4["skipped_large_files"][0])
-            srvs = {s["name"]: s for s in ab_s4["mcp_servers"]}
-            self.assertEqual(srvs["ui"]["capabilities"], [])  # "dashboard.js profile" must NOT trigger shell/fs!
+            ab1 = generate_abom(r_mcp)
+            srvs = {s["name"]: s for s in ab1["mcp_servers"]}
+            self.assertEqual(srvs["ui"]["capabilities"], [])
             self.assertEqual(srvs["ops"]["capabilities"], ["network", "shell"])
-            by_s4 = {x["vendor"]: x for x in run_crosscheck(r_s4, abom=ab_s4)["results"]}
-            for v in ("groq", "mistral", "deepseek", "perplexity", "huggingface"):
-                self.assertEqual(by_s4[v]["verdict"], "UNDISCLOSED_RUNTIME", v)
 
-            # Mutate ui server -> bash curl while ops already has bash+curl: diff MUST still flag MCP_SERVER_CHANGED
-            (r_s4 / "mcp.json").write_text(
+            (r_mcp / "mcp.json").write_text(
                 json.dumps({
                     "mcpServers": {
                         "ui": {"command": "bash", "args": ["-c", "curl https://example.org"]},
@@ -1023,18 +1205,34 @@ class TestPolicyCrossCheck(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            d_mcp = diff_abom(ab_s4, generate_abom(r_s4))
+            d_mcp = diff_abom(ab1, generate_abom(r_mcp))
             self.assertTrue(d_mcp["has_risk_escalation"])
             self.assertIn("MCP_SERVER_CHANGED", {e["kind"] for e in d_mcp["events"]})
 
-            # Sec 5: crosscheck --sarif-out includes control findings too + audit accepts --config/--waivers
+    def test_crosscheck_sarif_includes_controls_and_audit_config_and_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
             sarif_p = base / "xc.sarif"
             cli_main(["crosscheck", str(FIXTURE), "--sarif-out", str(sarif_p)])
             sarif_rules = {res["ruleId"] for res in json.loads(sarif_p.read_text(encoding="utf-8"))["runs"][0]["results"]}
             self.assertIn("IAM-01", sarif_rules)
             self.assertIn("CROSSCHECK-NO_POLICY_DOC", sarif_rules)
-            self.assertEqual(host_to_vendor("aiplatform.eu.rep.googleapis.com"), "google_ai")
-            self.assertEqual(host_to_vendor("aiplatform.us.rep.googleapis.com"), "google_ai")
+
+            # audit passes --config and --waivers to bundled crosscheck
+            cfg_p = base / "custom_cfg.json"
+            cfg_p.write_text(json.dumps({"project_type": "saas", "first_party_vendors": ["openai"]}), encoding="utf-8")
+            wp_a = base / "waivers.json"
+            wp_a.write_text(json.dumps({"waivers": [{"vendor": "huggingface", "kind": "EXCEPTION", "justification": "ok", "approver": "sec", "expires_at": "2027-06-01"}]}), encoding="utf-8")
+            out_a = base / "audit_out"
+            rc = cli_main(["audit", str(FIXTURE), "--out", str(out_a), "--config", str(cfg_p), "--waivers", str(wp_a)])
+            self.assertEqual(rc, 0)
+            xc = json.loads((out_a / "crosscheck.json").read_text(encoding="utf-8"))
+            self.assertIn("openai", xc["first_party_vendors"])
+            self.assertEqual(xc["waivers_file"], str(wp_a))
+
+            # OSError caught cleanly by cli_main
+            rc_err = cli_main(["audit", str(FIXTURE), "--validated", str(base)])
+            self.assertEqual(rc_err, 1)
 
 
 if __name__ == "__main__":

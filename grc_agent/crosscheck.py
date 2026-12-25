@@ -28,7 +28,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from .abom import generate_abom
+from .abom import classify_host, generate_abom
 from .scope import git_info, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
 
 EXTRA_SUBPROCESSOR_NAMES = {"subprocessors.md", "sub-processors.md", "subprocessor.md", "vendors.md", "dpa.md"}
@@ -92,42 +92,44 @@ VENDOR_ALIASES: dict[str, tuple[str, ...]] = {
     "datadog": ("http-intake.logs.datadoghq.com", "datadoghq.com", "datadog"),
 }
 
-SDK_TO_VENDOR: dict[str, str] = {
-    "openai": "openai",
-    "langchain_openai": "openai",
-    "anthropic": "anthropic",
-    "langchain_anthropic": "anthropic",
-    "google.genai": "google_ai",
-    "google.generativeai": "google_ai",
-    "vertexai": "google_ai",
-    "google_ai": "google_ai",
-    "langchain_google_vertexai": "google_ai",
-    "aws_bedrock": "aws_bedrock",
-    "langchain_aws": "aws_bedrock",
-    "boto3": "aws_bedrock",
-    "azure_ai_inference": "azure_ai_inference",
-    "groq": "groq",
-    "cohere": "cohere",
-    "mistralai": "mistral",
-    "together": "together",
-    "fireworks": "fireworks",
-    "deepseek": "deepseek",
-    "replicate": "replicate",
-    "litellm": "litellm",
-    "portkey_ai": "portkey",
-    "helicone": "helicone",
-    "openrouter": "openrouter",
-    "xai": "xai",
-    "deepgram": "deepgram",
-    "elevenlabs": "elevenlabs",
-    "assemblyai": "assemblyai",
-    "voyageai": "voyage",
-    "cerebras": "cerebras",
-    "nvidia": "nvidia",
-    "sentry_sdk": "sentry",
-    "posthog": "posthog",
-    "langfuse": "langfuse",
+# Vendor ID -> (vendor_id, category) mapping for SDK fallbacks so telemetry SDKs NEVER fall back to "ai_api".
+SDK_TO_VENDOR_INFO: dict[str, tuple[str, str]] = {
+    "openai": ("openai", "ai_api"),
+    "langchain_openai": ("openai", "ai_api"),
+    "anthropic": ("anthropic", "ai_api"),
+    "langchain_anthropic": ("anthropic", "ai_api"),
+    "google.genai": ("google_ai", "ai_api"),
+    "google.generativeai": ("google_ai", "ai_api"),
+    "vertexai": ("google_ai", "ai_api"),
+    "google_ai": ("google_ai", "ai_api"),
+    "langchain_google_vertexai": ("google_ai", "ai_api"),
+    "aws_bedrock": ("aws_bedrock", "ai_api"),
+    "langchain_aws": ("aws_bedrock", "ai_api"),
+    "boto3": ("aws_bedrock", "ai_api"),
+    "azure_ai_inference": ("azure_ai_inference", "ai_api"),
+    "groq": ("groq", "ai_api"),
+    "cohere": ("cohere", "ai_api"),
+    "mistralai": ("mistral", "ai_api"),
+    "together": ("together", "ai_api"),
+    "fireworks": ("fireworks", "ai_api"),
+    "deepseek": ("deepseek", "ai_api"),
+    "replicate": ("replicate", "ai_api"),
+    "litellm": ("litellm", "ai_proxy"),
+    "portkey_ai": ("portkey", "ai_proxy"),
+    "helicone": ("helicone", "ai_proxy"),
+    "openrouter": ("openrouter", "ai_proxy"),
+    "xai": ("xai", "ai_api"),
+    "deepgram": ("deepgram", "ai_api"),
+    "elevenlabs": ("elevenlabs", "ai_api"),
+    "assemblyai": ("assemblyai", "ai_api"),
+    "voyageai": ("voyage", "ai_api"),
+    "cerebras": ("cerebras", "ai_api"),
+    "nvidia": ("nvidia", "ai_api"),
+    "sentry_sdk": ("sentry", "telemetry"),
+    "posthog": ("posthog", "telemetry"),
+    "langfuse": ("langfuse", "telemetry"),
 }
+SDK_TO_VENDOR: dict[str, str] = {k: v[0] for k, v in SDK_TO_VENDOR_INFO.items()}
 
 # Category-level disclosure patterns (excludes bare "subprocessors" so headings never pass arbitrary vendors).
 CATEGORY_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -235,19 +237,10 @@ def _parse_policy_blocks(text: str) -> list[dict[str, Any]]:
 
 
 def host_to_vendor(host: str) -> str:
-    h = host.lower()
-    if "openai.azure.com" in h:
-        return "azure_openai"
-    if "services.ai.azure.com" in h or "models.inference.ai.azure.com" in h:
-        return "azure_ai_inference"
-    if "bedrock-runtime." in h:
-        return "aws_bedrock"
-    if (h.startswith("aiplatform.") or "-aiplatform." in h or ".aiplatform." in h) and h.endswith(".googleapis.com") or "vertexai.googleapis.com" in h:
-        return "google_ai"
-    if "sentry.io" in h:
-        return "sentry"
-    if "posthog.com" in h:
-        return "posthog"
+    h = host.lower().strip()
+    cls = classify_host(h)
+    if cls is not None:
+        return cls[0]
     for vendor, aliases in VENDOR_ALIASES.items():
         if h in aliases or any(h == a.strip() for a in aliases):
             return vendor
@@ -637,9 +630,10 @@ def run_crosscheck(
 
     # Medium-confidence fallback: check ALL SDK refs (preferring runtime/unknown) even if a test-only host exists.
     for sdk, refs in abom_data.get("ai_sdks", {}).items():
-        vendor = SDK_TO_VENDOR.get(sdk)
-        if not vendor or not refs:
+        sdk_info = SDK_TO_VENDOR_INFO.get(sdk)
+        if not sdk_info or not refs:
             continue
+        vendor, sdk_category = sdk_info
         existing = vendors_in_code.get(vendor)
         if existing and existing["runtime"]:
             continue
@@ -652,12 +646,12 @@ def run_crosscheck(
         )
         if existing and rt_ref is None:
             continue
-        entry["categories"].add("ai_api")
+        entry["categories"].add(sdk_category)
         if existing is None:
             entry["confidence"] = "medium"
         occ = {
             "host": f"sdk:{sdk} (env/default endpoint)",
-            "category": "ai_api",
+            "category": sdk_category,
             "file": chosen["file"],
             "line": 1,
             "sha256": chosen.get("sha256", ""),
@@ -732,7 +726,7 @@ def run_crosscheck(
         elif info["categories"] == {"model_download"}:
             verdict = "MODEL_DOWNLOAD"
             note = "Model weights/artifact download URL (does not imply user data or prompts are uploaded; verify license & provenance)."
-        elif info["categories"] == {"unknown_host"}:
+        elif info["categories"] == {"unknown_host"} and vendor not in VENDOR_ALIASES:
             if aff_hits:
                 verdict = "DISCLOSED"
                 note = "External host referenced in code appears in policy text."
