@@ -242,7 +242,7 @@ def host_to_vendor(host: str) -> str:
         return "azure_ai_inference"
     if "bedrock-runtime." in h:
         return "aws_bedrock"
-    if "aiplatform.googleapis.com" in h or "vertexai.googleapis.com" in h:
+    if (h.startswith("aiplatform.") or "-aiplatform." in h or ".aiplatform." in h) and h.endswith(".googleapis.com") or "vertexai.googleapis.com" in h:
         return "google_ai"
     if "sentry.io" in h:
         return "sentry"

@@ -24,7 +24,7 @@ from grc_agent.abom import diff_abom, generate_abom
 from grc_agent.claims import check_claims, init_claims
 from grc_agent.cli import main as cli_main
 from grc_agent.collect import collect_evidence, load_catalog
-from grc_agent.crosscheck import render_crosscheck_markdown, run_crosscheck
+from grc_agent.crosscheck import host_to_vendor, render_crosscheck_markdown, run_crosscheck
 from grc_agent.helpers import (
     diff_evidence,
     draft_questionnaire_answers,
@@ -1033,6 +1033,8 @@ class TestPolicyCrossCheck(unittest.TestCase):
             sarif_rules = {res["ruleId"] for res in json.loads(sarif_p.read_text(encoding="utf-8"))["runs"][0]["results"]}
             self.assertIn("IAM-01", sarif_rules)
             self.assertIn("CROSSCHECK-NO_POLICY_DOC", sarif_rules)
+            self.assertEqual(host_to_vendor("aiplatform.eu.rep.googleapis.com"), "google_ai")
+            self.assertEqual(host_to_vendor("aiplatform.us.rep.googleapis.com"), "google_ai")
 
 
 if __name__ == "__main__":
