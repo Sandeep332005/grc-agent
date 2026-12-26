@@ -2,8 +2,8 @@
 
 > **Scope & Honest Boundary:** Flags **possible disclosure gaps** only — never formal legal compliance verdicts. Calling a host does **not** prove personal data is sent; regional endpoints matter for cross-border review (DPDP Sec.16 / GDPR Ch.V); zero-retention and no-training terms are contractual and cannot be proven from code.
 
-- **Project type:** `self_hosted` | **Target commit:** `ee7f4624f93b5258b673bad490a79c500c4a1125` (`main`) | **Tool commit:** `b1aa1c1190dd6309be047ef15dce5d0724c47b7a`
-- **Generated (UTC):** `2026-12-25T16:21:40+00:00`
+- **Project type:** `self_hosted` | **Target commit:** `ee7f4624f93b5258b673bad490a79c500c4a1125` (`main`) | **Tool commit:** `166d9af15c5528d85cb70eea082d20ca841cb664`
+- **Generated (UTC):** `2026-12-26T00:59:53+00:00`
 - **Blocking gaps present:** `False` | **Require named:** `False` | **Baseline active:** `False`
 - **Policies loaded:** 1 | **Waivers:** `none` | **Local inference refs:** `8` | **Unscanned >1.5MB:** `0` | **Excluded dirs:** `none`
 - **Regulatory hooks:** GDPR `Art.13(1)(e), Art.28(2)/(4), Ch.V` · SOC 2 `CC9.2, CC2.3` (privacy: `P6.1, P6.4, P1.1`) · ISO 27001 `A.5.19-A.5.22` · DPDP `Sec.8, Sec.11(1)(b), Sec.16` (main duties May 2027; notice: `Sec.5`)
@@ -43,7 +43,7 @@
 | `next-auth.js.org` | `UNKNOWN_HOST` | `high` | 1/0/0 | `.env.prod.example:21` (f:`3299f8c6` l:`0556b42c`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `objectstorage.us-chicago-1.oraclecloud.com` | `UNKNOWN_HOST` | `high` | 4/0/0 | `.env.dev-oci.example:136` (f:`bf8bb8eb` l:`db4bb5bc`)<br>`.env.dev-oci.example:137` (f:`bf8bb8eb` l:`2aab290b`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `openai` | `INFO_SELF_HOSTED_OR_LIB` | `high` | 19/0/54 | `.env.dev.example:327` (f:`93ab4e11` l:`26de0e7e`)<br>`.env.prod.example:362` (f:`3299f8c6` l:`30271660`) | — | project_type=self_hosted: deployer controls data & subprocessor disclosures (INFO only). |
-| `openrouter` | `INFO_SELF_HOSTED_OR_LIB` | `high` | 2/0/8 | `packages/shared/src/server/llm/ai-sdk/providers/openai.ts:118` (f:`2ea3c9ff` l:`6e417c44`)<br>`packages/shared/src/server/llm/types.ts:486` (f:`c15775b1` l:`15fb3d0f`) | — | project_type=self_hosted: deployer controls data & subprocessor disclosures (INFO only). |
+| `openrouter` | `INFO_SELF_HOSTED_OR_LIB` | `high` | 2/0/9 | `packages/shared/src/server/llm/ai-sdk/providers/openai.ts:118` (f:`2ea3c9ff` l:`6e417c44`)<br>`packages/shared/src/server/llm/types.ts:486` (f:`c15775b1` l:`15fb3d0f`) | — | project_type=self_hosted: deployer controls data & subprocessor disclosures (INFO only). |
 | `platform.openai.com` | `UNKNOWN_HOST` | `high` | 2/0/0 | `packages/shared/src/utils/IORepresentation/chatML/types.ts:166` (f:`552ed579` l:`b2d3f779`)<br>`web/src/components/ModelParameters/index.tsx:225` (f:`44425928` l:`dff1c6ca`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `play.min.io` | `UNKNOWN_HOST` | `high` | 1/0/0 | `web/src/features/blobstorage-integration/components/StorageProviderFields.tsx:131` (f:`651e6ab8` l:`45723065`) | — | Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service). |
 | `posthog` | `INFO_SELF_HOSTED_OR_LIB` | `high` | 9/0/17 | `web/src/features/posthog-analytics/ServerPosthog.ts:6` (f:`7457bc46` l:`dfa56146`)<br>`web/src/features/posthog-integration/PostHogIntegrationPage.tsx:61` (f:`cb40b347` l:`8abed00c`) | — | project_type=self_hosted: deployer controls data & subprocessor disclosures (INFO only). |
