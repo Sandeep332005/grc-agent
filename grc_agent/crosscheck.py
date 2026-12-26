@@ -384,10 +384,16 @@ def _load_policy_sources(
         sha = hashlib.sha256(raw).hexdigest()
         decoded = raw.decode("utf-8", errors="replace")
         text = _strip_html(decoded) if p.suffix.lower() in {".html", ".htm"} else decoded
+        try:
+            lbl = p.resolve().relative_to(repo.resolve()).as_posix()
+            origin, pol_commit = "repo", repo_commit
+        except ValueError:
+            lbl = str(p)
+            origin, pol_commit = "external_file", "external"
         sources.append({
-            "label": str(p),
-            "origin": "external_file",
-            "commit": "external",
+            "label": lbl,
+            "origin": origin,
+            "commit": pol_commit,
             "kind": "privacy",
             "sha256": sha,
             "text": text,
