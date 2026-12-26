@@ -249,6 +249,8 @@ def cmd_crosscheck(args: argparse.Namespace) -> int:
         baseline=baseline,
         require_waiver_sig=args.require_waiver_sig,
         require_named=args.require_named,
+        strict_policy_paths=args.strict_policy_paths,
+        allow_config_policy_urls=args.allow_config_policy_urls,
         exclude_dirs=ex_dirs,
     )
     if args.output:
@@ -390,6 +392,8 @@ def build_parser() -> argparse.ArgumentParser:
     xcp.add_argument("--byok", action="append", help="BYOK user-choice provider ID (INFO only); repeatable.")
     xcp.add_argument("--baseline", help="Prior crosscheck.json baseline; fails only on new blocking vendors.")
     xcp.add_argument("--require-named", action="store_true", help="Treat category-only disclosures (DISCLOSED_BY_CATEGORY) as blocking.")
+    xcp.add_argument("--strict-policy-paths", action="store_true", help="Load only --policy and config policy_files (disable repo auto-discovery).")
+    xcp.add_argument("--allow-config-policy-urls", action="store_true", help="Opt-in to fetch policy_urls listed inside config JSON.")
     xcp.add_argument("--exclude-dir", action="append", help="Directory to exclude from scanning (e.g. custom out-dir); repeatable.")
     xcp.add_argument("--require-waiver-sig", action="store_true", help="Require valid hmac_sha256 using GRC_WAIVER_SECRET.")
     xcp.add_argument("-o", "--output", help="Write JSON report to path.")

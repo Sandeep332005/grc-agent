@@ -1384,6 +1384,147 @@ class TestPolicyCrossCheck(unittest.TestCase):
             rc_err = cli_main(["audit", str(FIXTURE), "--validated", str(base)])
             self.assertEqual(rc_err, 1)
 
+    def test_ci_workflow_sets_pythonpath_for_safe_mode(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "grc-audit.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 -P -m grc_agent", wf)
+        self.assertIn("PYTHONPATH: ${{ github.workspace }}", wf)
+
+    def test_ci_workflow_exercises_action_and_blocking_gate(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "grc-audit.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: ./", wf)
+        self.assertIn("--fail-on-undisclosed", wf)
+
+    def test_unprotected_nested_subprocessors_md_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            r = self._write_files(
+                base / "nested_pol",
+                {
+                    "src/x/call.py": 'U = "https://api.openai.com/v1"\n',
+                    "src/x/subprocessors.md": "# Subprocessors\n- OpenAI\n",
+                },
+            )
+            rep = run_crosscheck(r)
+            self.assertTrue(rep["has_blocking_gaps"])
+            self.assertEqual({x["vendor"]: x for x in rep["results"]}["openai"]["verdict"], "NO_POLICY_DOC")
+
+            # Also when base .crosscheck.json specifies policy_files, ignore other repo markdown files
+            cfg = base / "base_cfg.json"
+            cfg.write_text(json.dumps({"project_type": "saas", "policy_files": ["PRIVACY.md"]}), encoding="utf-8")
+            r2 = self._write_files(
+                base / "strict_cfg",
+                {
+                    "src/app.py": 'U = "https://api.openai.com/v1"\n',
+                    "PRIVACY.md": "We collect minimal diagnostics only.\n",
+                    "SUBPROCESSORS.md": "- OpenAI\n",
+                    "dpa.md": "- OpenAI\n",
+                },
+            )
+            rep2 = run_crosscheck(r2, config_path=cfg)
+            self.assertTrue(rep2["has_blocking_gaps"])
+            self.assertEqual({x["vendor"]: x for x in rep2["results"]}["openai"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+    def test_nested_grc_audit_out_directory_is_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self._write_files(
+                Path(td) / "nested_out",
+                {
+                    "src/grc-audit-out/secret.py": 'U = "https://openrouter.ai/api/v1"\n',
+                    "PRIVACY.md": "Minimal privacy notice.\n",
+                },
+            )
+            rep = run_crosscheck(r)
+            self.assertTrue(rep["has_blocking_gaps"])
+            self.assertEqual({x["vendor"]: x for x in rep["results"]}["openrouter"]["verdict"], "UNDISCLOSED_RUNTIME")
+
+    def test_vendor_subdomains_and_datadog_eu_detected(self) -> None:
+        hosts_and_vendors = [
+            ("https://router.huggingface.co/v1/chat/completions", "huggingface"),
+            ("https://api-inference.huggingface.co/models/x", "huggingface"),
+            ("https://gateway.helicone.ai/v1/chat/completions", "helicone"),
+            ("https://gateway.portkey.ai/v1/chat/completions", "portkey"),
+            ("https://aura.deepgram.com/v1/speak", "deepgram"),
+            ("https://api.us.elevenlabs.io/v1/text-to-speech", "elevenlabs"),
+            ("https://o123.ingest.de.sentry.io/456", "sentry"),
+            ("https://http-intake.logs.datadoghq.eu/api/v2/logs", "datadog"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for idx, (url, vendor) in enumerate(hosts_and_vendors):
+                r = self._write_files(
+                    base / f"sub_{idx}",
+                    {"src/call.py": f'U = "{url}"\n', "PRIVACY.md": "Minimal notice.\n"},
+                )
+                by_v = {x["vendor"]: x for x in run_crosscheck(r)["results"]}
+                self.assertIn(vendor, by_v, url)
+                self.assertEqual(by_v[vendor]["verdict"], "UNDISCLOSED_RUNTIME", url)
+
+            # Docs/www marketing links must still not trigger vendor detections
+            r_docs = self._write_files(
+                base / "sub_docs",
+                {
+                    "src/call.py": 'D = "https://docs.huggingface.co/hub"\nW = "https://www.sentry.io/welcome"\n',
+                    "PRIVACY.md": "Minimal notice.\n",
+                },
+            )
+            by_d = {x["vendor"]: x for x in run_crosscheck(r_docs)["results"]}
+            self.assertNotIn("huggingface", by_d)
+            self.assertNotIn("sentry", by_d)
+
+        # Also ensure unlisted root filenames (e.g. vendors.md, dpa.md) are ignored without config policy_files
+        with tempfile.TemporaryDirectory() as td2:
+            r3 = self._write_files(
+                Path(td2) / "unlisted_root",
+                {"src/app.py": 'U = "https://api.openai.com/v1"\n', "dpa.md": "- OpenAI\n", "vendors.md": "- OpenAI\n"},
+            )
+            rep3 = run_crosscheck(r3)
+            self.assertEqual({x["vendor"]: x for x in rep3["results"]}["openai"]["verdict"], "NO_POLICY_DOC")
+
+    def test_pr_crosscheck_json_policy_urls_never_fetched_by_audit_or_action(self) -> None:
+        action_txt = (ROOT / "action.yml").read_text(encoding="utf-8")
+        # BASE_DIR / from_base governance extraction MUST run before `audit` AND audit must receive --config / --waivers
+        idx_from_base = action_txt.index('from_base ".crosscheck.json"')
+        idx_audit = action_txt.index('python3 -m grc_agent "${AUDIT_ARGS[@]}"')
+        idx_xc = action_txt.index('python3 -m grc_agent "${XC_ARGS[@]}"')
+        self.assertLess(idx_from_base, idx_audit)
+        self.assertLess(idx_audit, idx_xc)
+        self.assertIn('AUDIT_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")', action_txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            r = self._write_files(
+                base / "ssrf_pr",
+                {
+                    "src/app.py": 'U = "https://api.openai.com/v1"\n',
+                    ".crosscheck.json": json.dumps({"project_type": "saas", "policy_urls": ["https://127.0.0.1:9/ssrf"]}),
+                },
+            )
+            out_a = base / "audit_out"
+            rc = cli_main(["audit", str(r), "--out", str(out_a)])
+            self.assertEqual(rc, 0)
+            rep = run_crosscheck(r)
+            self.assertEqual({x["vendor"]: x for x in rep["results"]}["openai"]["verdict"], "NO_POLICY_DOC")
+
+    def test_blank_lines_python_and_dockerfile_scan_fast(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            r = self._write_files(
+                Path(td) / "blanks",
+                {
+                    "src/blanks.py": "\n" * 100_000,
+                    "Dockerfile": ("\n" * 40_000) + "FROM python:3.12-slim\n",
+                    "PRIVACY.md": "Minimal privacy notice.\n",
+                },
+            )
+            t0 = time.perf_counter()
+            ab = generate_abom(r)
+            ev = collect_evidence(r)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(ab["skipped_large_files"], [])
+            self.assertEqual(ev["scope"]["skipped_large_files"], [])
+            self.assertLess(elapsed, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

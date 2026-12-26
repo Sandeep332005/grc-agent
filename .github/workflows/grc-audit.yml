@@ -19,9 +19,28 @@ jobs:
       - name: Run grc-agent unit tests (zero dependencies)
         run: python3 -m unittest discover -s tests -v
 
-      - name: Run Step 0 self-audit and library crosscheck (no network calls by default)
+      - name: Run Step 0 self-audit and verify blocking PR gate (offline)
+        env:
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           python3 -P -m grc_agent audit . --out ./grc-audit-out
-          # Static detector regexes in abom.py/crosscheck.py reference provider hostnames as literal match patterns.
+          # Static detector regexes in abom.py/crosscheck.py reference provider hostnames as literal match patterns,
+          # so self-crosscheck stays report-only; verify exit-10 blocking behavior on examples/pr-demo.
           python3 -P -m grc_agent crosscheck . --config .crosscheck.json --md-out ./grc-audit-out/crosscheck.md --sarif-out ./grc-audit-out/grc-agent.sarif
           cat ./grc-audit-out/trust-brief.md
+          set +e
+          python3 -P -m grc_agent crosscheck examples/pr-demo --fail-on-undisclosed --md-out ./grc-audit-out/pr-demo.md
+          RC=$?
+          set -e
+          if [ "$RC" -ne 10 ]; then
+            echo "::error::Expected exit 10 on examples/pr-demo, got ${RC}"
+            exit 1
+          fi
+
+      - name: Exercise composite action.yml entrypoint
+        uses: ./
+        with:
+          path: "."
+          out-dir: "grc-action-out"
+          project-type: "library"
+          fail-on-undisclosed: "false"

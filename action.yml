@@ -88,21 +88,22 @@ runs:
         # PYTHONSAFEPATH (Python 3.11+) stops a PR from shadowing grc_agent or stdlib modules (e.g. argparse.py).
         python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "::error::Python 3.11+ required for PYTHONSAFEPATH isolation"; exit 1; }
         mkdir -p "${INPUT_OUT_DIR}"
-        python3 -m grc_agent audit "${INPUT_PATH}" --out "${INPUT_OUT_DIR}"
-
-        XC_ARGS=(crosscheck "${INPUT_PATH}" "--exclude-dir=${INPUT_OUT_DIR}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
 
         GOV_CHANGED=""
         BASE_DIR=""
         cleanup() { [ -n "${BASE_DIR}" ] && rm -rf "${BASE_DIR}"; }
         trap cleanup EXIT
 
+        AUDIT_ARGS=(audit "${INPUT_PATH}" "--out=${INPUT_OUT_DIR}")
+        XC_ARGS=(crosscheck "${INPUT_PATH}" "--exclude-dir=${INPUT_OUT_DIR}" "-o" "${INPUT_OUT_DIR}/crosscheck.json" "--md-out=${INPUT_OUT_DIR}/crosscheck.md" "--sarif-out=${INPUT_OUT_DIR}/grc-agent.sarif")
+
         if [ -n "${BASE_REF}" ]; then
           BASE_DIR="$(mktemp -d)"
           git fetch --no-tags --depth=1 origin "${BASE_REF}" || { echo "::error::Cannot fetch base ${BASE_REF}"; exit 1; }
           BASE_SHA="$(git rev-parse FETCH_HEAD)"
 
-          # Copy a governance file from base, or write a safe default. Never fall back to the PR copy.
+          # Copy governance files from base BEFORE running audit or crosscheck
+          # so a PR cannot switch project_type, add waivers, or smuggle policy_urls.
           from_base() {
             if git cat-file -e "${BASE_SHA}:$1" 2>/dev/null; then
               git show "${BASE_SHA}:$1" > "$2"
@@ -114,6 +115,7 @@ runs:
           DEFAULT_CFG="$(python3 -I -c 'import json, os; print(json.dumps({"project_type": os.environ["INPUT_PROJECT_TYPE"]}))')"
           from_base ".crosscheck.json" "${BASE_DIR}/config.json" "${DEFAULT_CFG}"
           from_base "${INPUT_WAIVERS_FILE:-grc-waivers.json}" "${BASE_DIR}/waivers.json" '{"waivers":[]}'
+          AUDIT_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")
           XC_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")
           if [ -n "${INPUT_BASELINE_FILE}" ]; then
             from_base "${INPUT_BASELINE_FILE}" "${BASE_DIR}/baseline.json" '{"results":[]}'
@@ -123,12 +125,15 @@ runs:
           # Non-PR events (e.g. push) have no base ref; use explicit inputs + repo files if present.
           XC_ARGS+=("--project-type=${INPUT_PROJECT_TYPE}")
           if [ -n "${INPUT_WAIVERS_FILE}" ] && [ -f "${INPUT_WAIVERS_FILE}" ]; then
+            AUDIT_ARGS+=("--waivers=${INPUT_WAIVERS_FILE}")
             XC_ARGS+=("--waivers=${INPUT_WAIVERS_FILE}")
           fi
           if [ -n "${INPUT_BASELINE_FILE}" ] && [ -f "${INPUT_BASELINE_FILE}" ]; then
             XC_ARGS+=("--baseline=${INPUT_BASELINE_FILE}")
           fi
         fi
+
+        python3 -m grc_agent "${AUDIT_ARGS[@]}"
 
         if [ -n "${INPUT_FIRST_PARTY}" ]; then
           IFS=',' read -ra FPS <<< "${INPUT_FIRST_PARTY}"

@@ -31,61 +31,56 @@ HOSTNAME_RE = re.compile(
     r"""(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+(?:\.)?)(?![a-z0-9.-])"""
 )
 VERTEX_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z0-9-]+){0,2}\.googleapis\.com$")
-BEDROCK_HOST_RE = re.compile(r"^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$")
-SENTRY_HOST_RE = re.compile(r"^(?:o\d+\.)?ingest\.(?:[a-z0-9-]+\.)*sentry\.io$")
+BEDROCK_HOST_RE = re.compile(r"^bedrock(?:-runtime|-agent(?:-runtime)?)?\.[a-z0-9-]+\.amazonaws\.com$")
 ALPHA_TLD_RE = re.compile(r"^[a-z]{2,}$")
 TEMPLATE_VAR_RE = re.compile(r"\$\{[A-Za-z0-9_.:-]{1,64}\}")
 
-# Direct AI provider APIs, gateways/proxies, and observability/telemetry sinks (single source of truth)
-EXACT_VENDOR_HOSTS: dict[str, tuple[str, str]] = {
+NON_RUNTIME_SUBDOMAIN_PREFIXES = (
+    "docs.", "developer.", "developers.", "schemas.", "status.", "blog.", "community.", "support.", "www."
+)
+
+# Dedicated vendor domain roots: any non-docs/www subdomain maps cleanly to (vendor_id, category).
+VENDOR_DOMAIN_ROOTS: dict[str, tuple[str, str]] = {
     "api.openai.com": ("openai", "ai_api"),
-    "models.inference.ai.azure.com": ("azure_ai_inference", "ai_api"),
     "api.anthropic.com": ("anthropic", "ai_api"),
+    "models.inference.ai.azure.com": ("azure_ai_inference", "ai_api"),
     "generativelanguage.googleapis.com": ("google_ai", "ai_api"),
     "aiplatform.googleapis.com": ("google_ai", "ai_api"),
     "vertexai.googleapis.com": ("google_ai", "ai_api"),
-    "api.cohere.ai": ("cohere", "ai_api"),
-    "api.cohere.com": ("cohere", "ai_api"),
-    "api.groq.com": ("groq", "ai_api"),
-    "api.together.xyz": ("together", "ai_api"),
-    "api.mistral.ai": ("mistral", "ai_api"),
+    "cohere.ai": ("cohere", "ai_api"),
+    "cohere.com": ("cohere", "ai_api"),
+    "groq.com": ("groq", "ai_api"),
+    "together.xyz": ("together", "ai_api"),
+    "mistral.ai": ("mistral", "ai_api"),
     "huggingface.co": ("huggingface", "ai_api"),
-    "api.fireworks.ai": ("fireworks", "ai_api"),
-    "api.perplexity.ai": ("perplexity", "ai_api"),
-    "api.deepseek.com": ("deepseek", "ai_api"),
+    "fireworks.ai": ("fireworks", "ai_api"),
+    "perplexity.ai": ("perplexity", "ai_api"),
+    "deepseek.com": ("deepseek", "ai_api"),
     "api.x.ai": ("xai", "ai_api"),
-    "api.replicate.com": ("replicate", "ai_api"),
-    "api.deepgram.com": ("deepgram", "ai_api"),
-    "api.elevenlabs.io": ("elevenlabs", "ai_api"),
-    "api.assemblyai.com": ("assemblyai", "ai_api"),
-    "api.voyageai.com": ("voyage", "ai_api"),
-    "api.cerebras.ai": ("cerebras", "ai_api"),
-    "integrate.api.nvidia.com": ("nvidia", "ai_api"),
+    "replicate.com": ("replicate", "ai_api"),
+    "deepgram.com": ("deepgram", "ai_api"),
+    "elevenlabs.io": ("elevenlabs", "ai_api"),
+    "assemblyai.com": ("assemblyai", "ai_api"),
+    "voyageai.com": ("voyage", "ai_api"),
+    "cerebras.ai": ("cerebras", "ai_api"),
+    "api.nvidia.com": ("nvidia", "ai_api"),
     "build.nvidia.com": ("nvidia", "ai_api"),
     "openrouter.ai": ("openrouter", "ai_proxy"),
-    "api.portkey.ai": ("portkey", "ai_proxy"),
-    "oai.helicone.ai": ("helicone", "ai_proxy"),
-    "api.helicone.ai": ("helicone", "ai_proxy"),
-    "gateway.ai.cloudflare.com": ("cloudflare_ai_gw", "ai_proxy"),
+    "portkey.ai": ("portkey", "ai_proxy"),
+    "helicone.ai": ("helicone", "ai_proxy"),
     "litellm.ai": ("litellm", "ai_proxy"),
+    "gateway.ai.cloudflare.com": ("cloudflare_ai_gw", "ai_proxy"),
     "ai-gateway.vercel.sh": ("vercel_ai_gw", "ai_proxy"),
     "cloud.langfuse.com": ("langfuse", "telemetry"),
-    "us.cloud.langfuse.com": ("langfuse", "telemetry"),
-    "eu.cloud.langfuse.com": ("langfuse", "telemetry"),
-    "api.smith.langchain.com": ("langsmith", "telemetry"),
-    "api.braintrust.dev": ("braintrust", "telemetry"),
+    "smith.langchain.com": ("langsmith", "telemetry"),
+    "braintrust.dev": ("braintrust", "telemetry"),
     "sentry.io": ("sentry", "telemetry"),
-    "ingest.sentry.io": ("sentry", "telemetry"),
     "posthog.com": ("posthog", "telemetry"),
-    "app.posthog.com": ("posthog", "telemetry"),
-    "us.i.posthog.com": ("posthog", "telemetry"),
-    "eu.i.posthog.com": ("posthog", "telemetry"),
-    "api.segment.io": ("segment", "telemetry"),
+    "segment.io": ("segment", "telemetry"),
     "mixpanel.com": ("mixpanel", "telemetry"),
-    "api.mixpanel.com": ("mixpanel", "telemetry"),
-    "api.amplitude.com": ("amplitude", "telemetry"),
+    "amplitude.com": ("amplitude", "telemetry"),
     "datadoghq.com": ("datadog", "telemetry"),
-    "http-intake.logs.datadoghq.com": ("datadog", "telemetry"),
+    "datadoghq.eu": ("datadog", "telemetry"),
 }
 
 _CAT_TO_META = {
@@ -110,15 +105,16 @@ def _is_valid_hostname(h: str) -> bool:
 
 
 def classify_host(host: str) -> tuple[str, str] | None:
-    """Return `(vendor_id, category)` for a known AI/proxy/telemetry host, else `None`."""
+    """Return `(vendor_id, category)` for a known AI/proxy/telemetry host or subdomain, else `None`."""
     h = _normalize_host_token(host)
-    if not _is_valid_hostname(h) or h.startswith(("docs.", "developer.", "developers.", "schemas.")):
+    if not _is_valid_hostname(h) or h.startswith(NON_RUNTIME_SUBDOMAIN_PREFIXES):
         return None
-    direct = EXACT_VENDOR_HOSTS.get(h)
-    if direct is not None:
-        return direct
-    if h.endswith(".api.openai.com") and len(h) > len(".api.openai.com"):
-        return ("openai", "ai_api")
+    parts = h.split(".")
+    for i in range(len(parts) - 1):
+        cand = ".".join(parts[i:])
+        hit = VENDOR_DOMAIN_ROOTS.get(cand)
+        if hit is not None:
+            return hit
     if h.endswith(".openai.azure.com") and len(h) > len(".openai.azure.com"):
         return ("azure_openai", "ai_api")
     if h.endswith(".services.ai.azure.com") and len(h) > len(".services.ai.azure.com"):
@@ -127,16 +123,6 @@ def classify_host(host: str) -> tuple[str, str] | None:
         return ("google_ai", "ai_api")
     if BEDROCK_HOST_RE.fullmatch(h):
         return ("aws_bedrock", "ai_api")
-    if SENTRY_HOST_RE.fullmatch(h):
-        return ("sentry", "telemetry")
-    if h.endswith(".posthog.com"):
-        return ("posthog", "telemetry")
-    if h.endswith(".mixpanel.com"):
-        return ("mixpanel", "telemetry")
-    if h.endswith(".datadoghq.com"):
-        return ("datadog", "telemetry")
-    if h.endswith(".cloud.langfuse.com"):
-        return ("langfuse", "telemetry")
     return None
 
 

@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from .abom import classify_host, generate_abom
-from .scope import format_excluded_dirs, git_info, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
+from .scope import format_excluded_dirs, git_info, iter_repo_files, safe_read_text, sha256_file
 
-EXTRA_SUBPROCESSOR_NAMES = {"subprocessors.md", "sub-processors.md", "subprocessor.md", "vendors.md", "dpa.md"}
+AUTO_ROOT_POLICY_NAMES = {"privacy.md", "privacy-policy.md", "subprocessors.md", "security.md"}
+AUTO_ROOT_SECURITY_NAMES = {"security.md"}
 MAX_POLICY_URL_BYTES = 2_000_000
 MAX_WAIVER_DAYS = 365
 VALID_PROJECT_TYPES = {"saas", "library", "self_hosted"}
@@ -157,8 +158,8 @@ QUALIFIED_NEGATION_RE = re.compile(
 AFFIRMATIVE_PRE_RE = re.compile(
     r"""(?i)\b(we\s+use|uses|using|powered\s+by|hosted\s+(?:by|on)|routes?\s+through|routed\s+through|processed\s+(?:by|via|through)|shared\s+with|sent\s+to|transmitted\s+to|integrated\s+with|sub[\s-]?processors?\s+include|providers?\s+include|such\s+as|including)\b"""
 )
-LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
-TABLE_ROW_RE = re.compile(r"^\s*\|.+\|\s*$")
+LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+TABLE_ROW_RE = re.compile(r"^[ \t]*\|.+\|[ \t]*$")
 
 
 class _TextExtractor(HTMLParser):
@@ -350,25 +351,31 @@ def _load_policy_sources(
     extra_policies: list[Path] | None = None,
     policy_urls: list[str] | None = None,
     exclude_dirs: set[Path] | None = None,
+    discover_repo_policies: bool = True,
 ) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
 
-    for rel, full in iter_repo_files(repo, None, exclude_dirs=exclude_dirs):
-        name_l = full.name.lower()
-        parts_l = {part.lower() for part in Path(rel).parts[:-1]}
-        is_sub = name_l in EXTRA_SUBPROCESSOR_NAMES and not (parts_l & {".agents", ".claude", "skills", "tests", "examples"})
-        if is_canonical_policy_doc(rel, "privacy") or is_canonical_policy_doc(rel, "security") or is_sub:
-            txt = safe_read_text(full)
-            if txt:
-                kind = "security" if is_canonical_policy_doc(rel, "security") else "privacy"
-                sources.append({
-                    "label": rel,
-                    "origin": "repo",
-                    "commit": repo_commit,
-                    "kind": kind,
-                    "sha256": sha256_file(full),
-                    "text": txt,
-                })
+    if discover_repo_policies:
+        for rel, full in iter_repo_files(repo, None, exclude_dirs=exclude_dirs):
+            p_rel = Path(rel)
+            # Only auto-discover canonical root-level files covered by CODEOWNERS.
+            # Subdirectory files (src/x/subprocessors.md) or extra names (dpa.md/vendors.md)
+            # must be explicitly listed in base-branch .crosscheck.json policy_files or --policy.
+            if len(p_rel.parts) != 1:
+                continue
+            name_l = full.name.lower()
+            if name_l in AUTO_ROOT_POLICY_NAMES:
+                txt = safe_read_text(full)
+                if txt:
+                    kind = "security" if name_l in AUTO_ROOT_SECURITY_NAMES else "privacy"
+                    sources.append({
+                        "label": rel,
+                        "origin": "repo",
+                        "commit": repo_commit,
+                        "kind": kind,
+                        "sha256": sha256_file(full),
+                        "text": txt,
+                    })
 
     for p in extra_policies or []:
         if not p.is_file():
@@ -559,6 +566,8 @@ def run_crosscheck(
     baseline: dict[str, Any] | None = None,
     require_waiver_sig: bool = False,
     require_named: bool = False,
+    strict_policy_paths: bool = False,
+    allow_config_policy_urls: bool = False,
     exclude_dirs: set[Path] | None = None,
     hmac_secret: str | None = None,
     today: dt.date | None = None,
@@ -576,7 +585,10 @@ def run_crosscheck(
     byok = {v.strip().lower() for v in (cfg.get("byok_providers", []) + (byok_providers or []))}
     cfg_policies = [Path(p) if Path(p).is_absolute() else (repo / p) for p in cfg.get("policy_files", [])]
     all_extra_policies = cfg_policies + list(extra_policies or [])
-    all_policy_urls = list(cfg.get("policy_urls", [])) + list(policy_urls or [])
+    # Never auto-fetch network URLs from repo config unless explicitly opted in; CLI --policy-url always works.
+    cfg_urls = list(cfg.get("policy_urls", [])) if allow_config_policy_urls else []
+    all_policy_urls = cfg_urls + list(policy_urls or [])
+    use_strict = strict_policy_paths or bool(cfg.get("strict_policy_paths")) or bool(cfg_policies)
 
     git = git_info(repo)
     tool_git = git_info(Path(__file__).resolve().parent.parent)
@@ -589,6 +601,7 @@ def run_crosscheck(
         extra_policies=all_extra_policies,
         policy_urls=all_policy_urls,
         exclude_dirs=exclude_dirs,
+        discover_repo_policies=not use_strict,
     )
     privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
 

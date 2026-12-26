@@ -25,7 +25,6 @@ SKIP_DIRS = {
     ".next",
     "target",
     ".mypy_cache",
-    "grc-audit-out",
 }
 
 MAX_FILE_BYTES = 1_500_000  # 1.5 MB cap; oversized files are tracked explicitly rather than silently ignored
@@ -125,10 +124,10 @@ _SCOPED_JS_ALTS = (
     r"onnxruntime|chromadb|pinecone|litellm"
 )
 
-# Python: supports `import a, openai`, `from X import ...`, `from google import genai`
-PY_FROM_RE = re.compile(rf"^\s*from\s+({_ALT})(?:[.\s]|$)", re.M)
-PY_FROM_GOOGLE_GENAI_RE = re.compile(r"^\s*from\s+google\s+import\s+(?:[^#\n]*\bgenai\b)", re.M)
-PY_IMPORT_LINE_RE = re.compile(r"^\s*import\s+([^\n#]+)", re.M)
+# Python: supports `import a, openai`, `from X import ...`, `from google import genai` (single-line safe)
+PY_FROM_RE = re.compile(rf"^[ \t]*from[ \t]+({_ALT})(?:[.\s]|$)", re.M)
+PY_FROM_GOOGLE_GENAI_RE = re.compile(r"^[ \t]*from[ \t]+google[ \t]+import[ \t]+(?:[^#\n]*\bgenai\b)", re.M)
+PY_IMPORT_LINE_RE = re.compile(r"^[ \t]*import[ \t]+([^\n#]+)", re.M)
 PY_PKG_TOK_RE = re.compile(rf"\b({_ALT})(?:\.|\s|,|$)")
 
 # JS/TS: supports multi-line `import {\n...\n} from "pkg"`, `await import("pkg")`, `require("pkg")`
@@ -352,9 +351,6 @@ def _tracked_files(repo: Path) -> set[str]:
 
 
 def _is_under_excluded(rel: str, excluded_prefixes: tuple[str, ...]) -> bool:
-    parts = Path(rel).parts
-    if any(part == "grc-audit-out" for part in parts):
-        return True
     for pref in excluded_prefixes:
         if rel == pref or rel.startswith(pref + "/"):
             return True

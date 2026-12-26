@@ -40,9 +40,9 @@ WILDCARD_MCP_RE = re.compile(
     r"""(?i)("auto_?approve"\s*:\s*true|auto_?approve\s*:\s*true|"tools"\s*:\s*\[\s*"\*"\s*\]|"allowed"\s*:\s*\[\s*"\*"\s*\]|"allow"\s*:\s*\[\s*"\*"\s*\]|"permissions"\s*:\s*\[\s*"\*"\s*\])"""
 )
 USES_RE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*([^\s#]+)", re.M)
-ARG_RE = re.compile(r"""^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"]?([^'"\s#]+)['"]?""", re.I | re.M)
-FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.I | re.M)
-USER_RE = re.compile(r"^\s*USER\s+(\S+)", re.I | re.M)
+ARG_RE = re.compile(r"""^[ \t]*ARG[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*['"]?([^'"\s#]+)['"]?""", re.I | re.M)
+FROM_RE = re.compile(r"^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?(\S+)(?:[ \t]+AS[ \t]+(\S+))?", re.I | re.M)
+USER_RE = re.compile(r"^[ \t]*USER[ \t]+(\S+)", re.I | re.M)
 HASHED_REQ_RE = re.compile(r"--hash=sha256:")
 VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 DOC_PLACEHOLDER_RE = re.compile(
