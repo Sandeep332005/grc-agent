@@ -5,7 +5,6 @@ RUN useradd --create-home --shell /usr/sbin/nologin grc
 WORKDIR /opt/grc-agent
 
 COPY grc_agent/ ./grc_agent/
-COPY controls/ ./controls/
 COPY LICENSE README.md ./
 
 USER grc

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grc-agent"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency, 100% local offline Step 0 GRC pre-audit, ABOM, and Policy-Code-Evidence cross-check toolkit."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -30,5 +30,5 @@ grc-agent = "grc_agent.cli:main"
 [tool.setuptools]
 packages = ["grc_agent"]
 
-[tool.setuptools.data-files]
-"share/grc-agent/controls" = ["controls/catalog.json"]
+[tool.setuptools.package-data]
+grc_agent = ["controls/*.json"]

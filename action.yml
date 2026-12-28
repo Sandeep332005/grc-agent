@@ -87,6 +87,13 @@ runs:
         set -euo pipefail
         # PYTHONSAFEPATH (Python 3.11+) stops a PR from shadowing grc_agent or stdlib modules (e.g. argparse.py).
         python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "::error::Python 3.11+ required for PYTHONSAFEPATH isolation"; exit 1; }
+        # out-dir is excluded from the scan, so code committed there would be invisible to the gate.
+        if [ -n "$(git ls-files -- "${INPUT_OUT_DIR}" 2>/dev/null | head -n 1 || true)" ]; then
+          if [ "${INPUT_FAIL_ON_UNDISCLOSED}" = "true" ]; then
+            echo "::error::Tracked files found in out-dir '${INPUT_OUT_DIR}', which is not scanned. Remove them or change out-dir."; exit 1
+          fi
+          echo "::warning::Tracked files in out-dir '${INPUT_OUT_DIR}' are not scanned."
+        fi
         mkdir -p "${INPUT_OUT_DIR}"
 
         GOV_CHANGED=""
@@ -117,7 +124,17 @@ runs:
             git diff --quiet "${BASE_SHA}" HEAD -- "$1" || GOV_CHANGED="${GOV_CHANGED} $1"
           }
           DEFAULT_CFG="$(python3 -I -c 'import json, os; print(json.dumps({"project_type": os.environ["INPUT_PROJECT_TYPE"]}))')"
-          from_base ".crosscheck.json" "${BASE_DIR}/config.json" "${DEFAULT_CFG}"
+          # With `path: apps/web`, prefer that package's own config (as push runs do), else the root one.
+          CFG_FILE=".crosscheck.json"
+          SUB="${INPUT_PATH#"${GITHUB_WORKSPACE:-}/"}"; SUB="${SUB#./}"; SUB="${SUB%/}"
+          if [ -n "${SUB}" ] && [ "${SUB}" != "." ]; then
+            if git cat-file -e "${BASE_SHA}:${SUB}/.crosscheck.json" 2>/dev/null; then
+              CFG_FILE="${SUB}/.crosscheck.json"
+            elif [ -f "${SUB}/.crosscheck.json" ]; then
+              GOV_CHANGED="${GOV_CHANGED} ${SUB}/.crosscheck.json"
+            fi
+          fi
+          from_base "${CFG_FILE}" "${BASE_DIR}/config.json" "${DEFAULT_CFG}"
           from_base "${INPUT_WAIVERS_FILE:-grc-waivers.json}" "${BASE_DIR}/waivers.json" '{"waivers":[]}'
           AUDIT_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")
           XC_ARGS+=("--config=${BASE_DIR}/config.json" "--waivers=${BASE_DIR}/waivers.json")
@@ -170,6 +187,16 @@ runs:
         cat "${INPUT_OUT_DIR}/crosscheck.md" >> "${GITHUB_STEP_SUMMARY}"
 
         if [ "${INPUT_COMMENT_PR}" = "true" ] && [ -n "${PR_NUMBER}" ] && command -v gh >/dev/null 2>&1; then
-          gh pr comment "${PR_NUMBER}" --body-file "${INPUT_OUT_DIR}/crosscheck.md" || true
+          # Update one marked comment per PR instead of adding a new one on every push.
+          MARKER='<!-- grc-agent:crosscheck -->'
+          BODY="${INPUT_OUT_DIR}/pr-comment.md"
+          python3 -I -c 'import sys; t = open(sys.argv[1], encoding="utf-8").read(); n = 60000; print(sys.argv[2] + "\n" + t[:n] + ("\n\n_Truncated; see the job summary._" if len(t) > n else ""))' "${INPUT_OUT_DIR}/crosscheck.md" "${MARKER}" > "${BODY}"
+          API="repos/${GITHUB_REPOSITORY}/issues"
+          CID="$(gh api --paginate "${API}/${PR_NUMBER}/comments" --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"${MARKER}\"))) | .id" | tail -n 1)" || CID=""
+          if [ -n "${CID}" ]; then
+            gh api -X PATCH "${API}/comments/${CID}" -F "body=@${BODY}" >/dev/null || echo "::warning::Could not update PR comment"
+          else
+            gh pr comment "${PR_NUMBER}" --body-file "${BODY}" || echo "::warning::Could not post PR comment (needs pull-requests: write; fork PRs get a read-only token)"
+          fi
         fi
         exit "${RC}"

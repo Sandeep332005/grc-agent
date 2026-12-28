@@ -55,6 +55,9 @@ docker run --rm -v "$PWD:/repo:ro" grc-agent crosscheck /repo
   - Runs with `PYTHONSAFEPATH=1` (Python `3.11+`) so a PR cannot shadow `grc_agent/` or stdlib modules (e.g., `argparse.py`).
   - Fetches the base ref/SHA and exits with an error if the fetch fails (never treats failed fetch as "file absent").
   - Loads `.crosscheck.json`, `grc-waivers.json`, and any baseline **strictly from base**, writing safe defaults when absent on base so a PR cannot add its own first `.crosscheck.json` or waiver.
+  - With `path: apps/web`, uses `apps/web/.crosscheck.json` from base when it exists, otherwise the root file.
+  - Refuses to pass (when `fail-on-undisclosed` is `"true"`) if tracked files sit inside `out-dir`, because that folder is not scanned.
+  - With `comment-pr: "true"`, keeps one PR comment up to date instead of posting a new one per push.
   - Uses `git diff --quiet <base_sha> HEAD` (shallow-safe) to flag governance edits.
 - **Required in your own repository:** `.github/CODEOWNERS` in *this* repo protects only *this* repo. In your repo:
   - Copy and customize `.github/CODEOWNERS` (replacing `@Sandeep332005`) to cover `.github/CODEOWNERS`, `.github/workflows/`, `action.yml`, `.crosscheck.json`, `grc-waivers.json`, any baseline file (`*baseline*.json`), and root privacy/subprocessor/security policies (`PRIVACY*`, `SUBPROCESSORS.md`, `SECURITY*`, etc., plus any paths listed in `policy_files`).
@@ -99,6 +102,7 @@ These two committed reports are smoke tests showing noise filtering and commit a
 - **`DISCLOSED`** is returned **only** for a vendor named in a markdown table row, a bullet/numbered list item, or a negation-free explicit affirmative sentence (`"we use X"`, `"powered by X"`), with soft-wrapped paragraph lines joined before matching.
 - **Unqualified denials** (`"We do not use OpenAI, Anthropic, or OpenRouter."`, `"We stopped using OpenRouter."`, `"OpenRouter is not a subprocessor."`, wrapped `"We never send your data to\nOpenRouter."`) return **`NEGATED_CONTRADICTION`** (blocking).
 - **Qualified or ambiguous mentions** (`"We never send personal data to OpenAI for training or any other purpose."`, bare prose) return **`NEEDS_REVIEW`** (blocking until clarified in a table/list or waived with strict boolean `"allow_negated_override": true`).
+- **Denied lists:** vendors listed under a denial (`"We do not use:"` followed by a list, or a heading such as `## Prohibited vendors`) return **`NEGATED_CONTRADICTION`**, wrapped list lines are read as one item, and HTML comments never count as disclosure.
 - Bare words `"replicate"` and `"cohere"` are removed from aliases, and `azure_openai` is separated from `openai`.
 - `NO_POLICY_DOC` blocks **only** runtime hits (never test-only hosts).
 - When `GRC_WAIVER_SECRET` is set, **every** waiver must carry a valid `hmac_sha256` signature (deleting the signature fails). Max waiver duration is `365` days.

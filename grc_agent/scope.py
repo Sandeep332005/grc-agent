@@ -69,6 +69,19 @@ AI_PKG_NAMES = (
     "langchain-anthropic",
     "langchain_google_vertexai",
     "langchain-google-vertexai",
+    "langchain_google_genai",
+    "langchain-google-genai",
+    "langchain_groq",
+    "langchain-groq",
+    "langchain_mistralai",
+    "langchain-mistralai",
+    "langchain_cohere",
+    "langchain-cohere",
+    "langchain_together",
+    "langchain-together",
+    "langchain_fireworks",
+    "langchain-fireworks",
+    "langsmith",
     "langchain_aws",
     "langchain-aws",
     "langchain",
@@ -117,6 +130,7 @@ _SCOPED_JS_ALTS = (
     r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|"
     r"@google-cloud/vertexai|@langchain/[a-z0-9_-]+|@ai-sdk/[a-z0-9_-]+|"
     r"@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@vercel/ai|"
+    r"@aws-sdk/client-bedrock(?:-agent)?(?:-runtime)?|langsmith|"
     r"@sentry/[a-z0-9_-]+|@mistralai/mistralai|@deepgram/sdk|@cerebras/cerebras_cloud_sdk|"
     r"@helicone/[a-z0-9_-]+|helicone|"
     r"cohere-ai|groq-sdk|together-ai|portkey-ai|posthog-node|posthog-js|langfuse|"
@@ -144,7 +158,7 @@ MULTI_LANG_IMPORT_RE = re.compile(
     rf"""(?im)^[ \t]*(?:use|using|import)[ \t]+(?:[a-z0-9_]+\.)*?({_ALT})(?:[:./"'\s;]|$)|^[ \t]*"[^"\n]*?({_ALT})(?:[:./"'\s;]|$)""",
 )
 MANIFEST_DEP_RE = re.compile(
-    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|@helicone/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
+    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|{_SCOPED_JS_ALTS})(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
 )
 BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent(?:-runtime)?)?\b")
 BEDROCK_CLIENT_CALL_RE = re.compile(
@@ -183,7 +197,10 @@ def _normalize_ai_name(raw: str) -> str:
             return "aws_bedrock"
         if sub in {"google", "google_vertex"}:
             return "google_ai"
-        return sub
+        # Provider package names that differ from the catalog's SDK keys.
+        return {"mistral": "mistralai", "azure": "azure_openai", "togetherai": "together"}.get(sub, sub)
+    if r.startswith("@aws_sdk/client_bedrock"):
+        return "aws_bedrock"
     if r.startswith("@openrouter/"):
         return "openrouter"
     if r.startswith("@helicone/") or r == "helicone":
@@ -307,27 +324,53 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _in_git_worktree(repo: Path) -> bool:
+    """True for a repo root, or for a subdirectory (monorepo package) with files committed in the parent repo.
+
+    An untracked directory inside someone else's checkout (e.g. `.venv/site-packages`) is not treated as git.
+    """
+    if (repo / ".git").exists():
+        return True
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-tree", "HEAD"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def git_ignored_paths(repo: Path) -> tuple[str, ...]:
+    """Untracked, git-ignored paths relative to `repo` (wholly ignored directories end with `/`)."""
+    if not _in_git_worktree(repo):
+        return ()
+    cmd = ["git", "-C", str(repo), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    return tuple(os.fsdecode(p) for p in r.stdout.split(b"\0") if p) if r.returncode == 0 else ()
+
+
 def git_info(repo: Path) -> dict[str, str]:
     info = {"commit": "non-git", "branch": "unknown"}
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return info
     for key, args in (("commit", ["rev-parse", "HEAD"]), ("branch", ["rev-parse", "--abbrev-ref", "HEAD"])):
         try:
             r = subprocess.run(["git", "-C", str(repo)] + args, capture_output=True, text=True, timeout=5)
             if r.returncode == 0 and r.stdout.strip():
                 info[key] = r.stdout.strip()
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             break
     return info
 
 
 def git_changed_files(repo: Path) -> set[str] | None:
     """Return repo-relative paths changed vs HEAD (staged, unstaged, untracked), or None if unavailable."""
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return None
     changed: set[str] = set()
     cmds = [
-        ["git", "-C", str(repo), "diff", "--name-only", "HEAD"],
+        ["git", "-C", str(repo), "diff", "--name-only", "--relative", "HEAD"],
         ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
     ]
     for cmd in cmds:
@@ -335,13 +378,13 @@ def git_changed_files(repo: Path) -> set[str] | None:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
                 changed.update(line.strip() for line in r.stdout.splitlines() if line.strip())
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
     return changed
 
 
 def _tracked_files(repo: Path) -> set[str]:
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return set()
     try:
         r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=60)

@@ -381,7 +381,10 @@ def build_sarif(
     if crosscheck:
         for r in crosscheck.get("results", []):
             verdict = r.get("verdict")
-            if verdict not in {"NEGATED_CONTRADICTION", "NEEDS_REVIEW", "UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "UNDISCLOSED_NON_RUNTIME"}:
+            reportable = {"NEGATED_CONTRADICTION", "NEEDS_REVIEW", "UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "UNDISCLOSED_NON_RUNTIME"}
+            if crosscheck.get("require_named"):
+                reportable.add("DISCLOSED_BY_CATEGORY")  # blocking in this mode, so it must be visible
+            if verdict not in reportable:
                 continue
             rule_id = f"CROSSCHECK-{verdict}"
             level = "warning" if verdict == "UNDISCLOSED_NON_RUNTIME" else "error"
@@ -417,7 +420,7 @@ def build_sarif(
                     "driver": {
                         "name": "grc-agent",
                         "version": version,
-                        "informationUri": "https://github.com/grc-agent/grc-agent",
+                        "informationUri": "https://github.com/Sandeep332005/grc-agent",
                         "rules": [rules[k] for k in sorted(rules)],
                     }
                 },

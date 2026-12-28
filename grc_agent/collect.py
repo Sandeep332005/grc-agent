@@ -6,15 +6,13 @@ import datetime as dt
 import json
 import re
 import time
-import sys
 from pathlib import Path
 from typing import Any
 
-from .scope import discover_scope, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
+from .scope import discover_scope, git_ignored_paths, is_canonical_policy_doc, iter_repo_files, safe_read_text, sha256_file
 
-_REPO_CATALOG = Path(__file__).resolve().parent.parent / "controls" / "catalog.json"
-_SHARED_CATALOG = Path(sys.prefix) / "share" / "grc-agent" / "controls" / "catalog.json"
-DEFAULT_CATALOG = _REPO_CATALOG if _REPO_CATALOG.is_file() else _SHARED_CATALOG
+# Shipped inside the package so every install layout (venv, --user, --target, distro Python) finds it.
+DEFAULT_CATALOG = Path(__file__).resolve().parent / "controls" / "catalog.json"
 
 SECRET_VALUE_RE = re.compile(
     r"""(?i)\b(api[_-]?key|secret|password|token|private[_-]?key)\b\s*[:=]\s*['"]?([A-Za-z0-9/_\-+.]{16,})['"]?"""
@@ -226,8 +224,15 @@ def collect_evidence(
     gitignore_text = get_text(".gitignore") if (repo / ".gitignore").is_file() else None
     all_files = list(iter_repo_files(repo, None, exclude_dirs=exclude_dirs))
 
+    # IAM-03 is about committed credentials: a git-ignored local `.env` is the recommended setup, not a finding.
+    ignored = git_ignored_paths(repo)
+
+    def is_ignored(rel: str) -> bool:
+        return any(rel == ig or (ig.endswith("/") and rel.startswith(ig)) for ig in ignored)
+
     for rel in surfaces["secret_candidates"]:
-        secret_hits.append(_cite(repo, rel, 1, f"Sensitive filename pattern tracked: {rel}", get_hash(rel)))
+        if not is_ignored(rel):
+            secret_hits.append(_cite(repo, rel, 1, f"Sensitive filename pattern present: {rel}", get_hash(rel)))
 
     for rel, full in all_files:
         lower = rel.lower()
@@ -237,7 +242,7 @@ def collect_evidence(
             continue
 
         # Secret-like assignments (redacted excerpt — never emit literal secret values, no silent cap!)
-        if ext in {".py", ".js", ".ts", ".yml", ".yaml", ".json", ".toml", ".env", ".sh"}:
+        if ext in {".py", ".js", ".ts", ".yml", ".yaml", ".json", ".toml", ".env", ".sh"} and not is_ignored(rel):
             is_synth = any(tok in lower for tok in SYNTHETIC_PATH_MARKERS)
             for m in SECRET_VALUE_RE.finditer(txt):
                 val = m.group(2).lower()

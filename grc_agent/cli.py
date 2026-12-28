@@ -231,6 +231,11 @@ def cmd_ledger_append(args: argparse.Namespace) -> int:
 def cmd_crosscheck(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
     ex_dirs = {Path(d).resolve() for d in (args.exclude_dir or [])}
+    # This run's own baseline/output JSON names vendors; scanning it would keep re-reporting removed ones.
+    for own in (args.baseline, args.output):
+        own_p = Path(own).resolve() if own else None
+        if own_p and own_p.suffix == ".json" and repo.resolve() in own_p.parents and not (ex_dirs & set(own_p.parents)):
+            ex_dirs.add(own_p)
     ev = _read_json(Path(args.evidence)) if args.evidence else collect_evidence(repo, exclude_dirs=ex_dirs)
     abom = _read_json(Path(args.abom)) if args.abom else generate_abom(repo, exclude_dirs=ex_dirs)
     extra_p = [Path(p) for p in (args.policy or [])]

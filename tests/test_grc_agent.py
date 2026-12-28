@@ -1528,7 +1528,7 @@ class TestPolicyCrossCheck(unittest.TestCase):
     def test_pr_crosscheck_json_policy_urls_never_fetched_by_audit_or_action(self) -> None:
         action_txt = (ROOT / "action.yml").read_text(encoding="utf-8")
         # BASE_DIR / from_base governance extraction MUST run before `audit` AND audit must receive --config / --waivers
-        idx_from_base = action_txt.index('from_base ".crosscheck.json"')
+        idx_from_base = action_txt.index('from_base "${CFG_FILE}"')
         idx_audit = action_txt.index('python3 -m grc_agent "${AUDIT_ARGS[@]}"')
         idx_xc = action_txt.index('python3 -m grc_agent "${XC_ARGS[@]}"')
         self.assertLess(idx_from_base, idx_audit)

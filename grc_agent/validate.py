@@ -43,13 +43,16 @@ def validate_findings(
     downgraded = 0
     rejected_unknown_ids = 0
 
-    for item in findings:
+    for raw_item in findings:
+        item = raw_item if isinstance(raw_item, dict) else {}
         cid = str(item.get("control_id", "")).strip()
         claimed = str(item.get("status", "UNKNOWN")).upper().strip()
         if claimed not in VALID_STATUSES:
             claimed = "UNKNOWN"
         rationale = str(item.get("rationale", "")).strip()
         citations = item.get("citations") or []
+        if not isinstance(citations, list):
+            citations = [citations]
 
         if cid not in valid_controls:
             rejected_unknown_ids += 1
@@ -82,6 +85,9 @@ def validate_findings(
             good_cites = []
             errors = []
             for c in citations:
+                if not isinstance(c, dict):
+                    errors.append("malformed_citation")
+                    continue
                 rel = str(c.get("file", ""))
                 claimed_hash = str(c.get("sha256", "")).strip().lower()
                 line = c.get("line")
@@ -133,7 +139,8 @@ def validate_findings(
                 "claimed_status": claimed,
                 "verified_status": claimed,
                 "verdict": "VERIFIED",
-                "reason": f"{len(good_cites)} citation(s) matched live file SHA-256, line bounds, and excerpt.",
+                "reason": f"{len(good_cites)} citation(s) matched live file SHA-256, line bounds, and excerpt."
+                + (f" Dropped {len(errors)} unverified: {'; '.join(errors)}." if errors else ""),
                 "citations": good_cites,
                 "rationale": rationale,
             })

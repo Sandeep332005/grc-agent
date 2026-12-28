@@ -51,6 +51,7 @@ VENDOR_DOMAIN_ROOTS: dict[str, tuple[str, str]] = {
     "cohere.com": ("cohere", "ai_api"),
     "groq.com": ("groq", "ai_api"),
     "together.xyz": ("together", "ai_api"),
+    "api.together.ai": ("together", "ai_api"),
     "mistral.ai": ("mistral", "ai_api"),
     "huggingface.co": ("huggingface", "ai_api"),
     "fireworks.ai": ("fireworks", "ai_api"),
@@ -161,6 +162,10 @@ DB_RE = re.compile(r"\b(postgres|postgresql|mysql|sqlite|mongodb|redis|sql|duckd
 
 # Strictly Hugging Face weight artifact download URLs (never prose/comments like "# download model")
 MODEL_DOWNLOAD_RE = re.compile(r"""(?i)https?://huggingface\.co/[^\s'"`]+/resolve/""")
+
+
+# grc-agent's own root governance files name vendors/hosts by design; they are not code that calls them.
+GOVERNANCE_FILES = {".crosscheck.json", "grc-waivers.json"}
 
 
 def _extract_region(text: str) -> str | None:
@@ -274,7 +279,7 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
             or name_l.startswith("requirements-")
         )
-        if not scannable:
+        if not scannable or rel in GOVERNANCE_FILES:
             continue
 
         txt = safe_read_text(full, skipped_large=skipped_large_files, rel=rel)
