@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -1393,6 +1394,50 @@ class TestPolicyCrossCheck(unittest.TestCase):
         wf = (ROOT / ".github" / "workflows" / "grc-audit.yml").read_text(encoding="utf-8")
         self.assertIn("uses: ./", wf)
         self.assertIn("--fail-on-undisclosed", wf)
+
+    def test_action_yml_push_mode_exits_zero_with_empty_base_ref(self) -> None:
+        action_txt = (ROOT / "action.yml").read_text(encoding="utf-8")
+        marker = "      run: |\n"
+        self.assertIn(marker, action_txt)
+        script_lines = []
+        for line in action_txt.split(marker, 1)[1].splitlines():
+            script_lines.append(line[8:] if line.startswith("        ") else line)
+        script = "\n".join(script_lines) + "\n"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = self._write_files(
+                base / "lib_repo",
+                {
+                    "src/app.py": 'import openai\n',
+                    "README.md": "# Lib\n",
+                },
+            )
+            out_dir = base / "out"
+            summary = base / "summary.md"
+            env = dict(
+                os.environ,
+                PYTHONPATH=str(ROOT),
+                PYTHONSAFEPATH="1",
+                INPUT_PATH=str(repo),
+                INPUT_OUT_DIR=str(out_dir),
+                INPUT_PROJECT_TYPE="library",
+                INPUT_FIRST_PARTY="",
+                INPUT_BYOK="",
+                INPUT_POLICY_FILE="",
+                INPUT_WAIVERS_FILE="grc-waivers.json",
+                INPUT_BASELINE_FILE="",
+                INPUT_REQUIRE_NAMED="false",
+                INPUT_FAIL_ON_UNDISCLOSED="false",
+                INPUT_COMMENT_PR="false",
+                BASE_REF="",
+                PR_NUMBER="",
+                GH_TOKEN="",
+                GITHUB_STEP_SUMMARY=str(summary),
+            )
+            proc = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertTrue((out_dir / "crosscheck.md").is_file())
+            self.assertTrue(summary.is_file() and summary.stat().st_size > 0)
 
     def test_unprotected_nested_subprocessors_md_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as td:

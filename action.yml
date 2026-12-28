@@ -91,7 +91,11 @@ runs:
 
         GOV_CHANGED=""
         BASE_DIR=""
-        cleanup() { [ -n "${BASE_DIR}" ] && rm -rf "${BASE_DIR}"; }
+        cleanup() {
+          if [ -n "${BASE_DIR}" ]; then
+            rm -rf "${BASE_DIR}"
+          fi
+        }
         trap cleanup EXIT
 
         AUDIT_ARGS=(audit "${INPUT_PATH}" "--out=${INPUT_OUT_DIR}")
