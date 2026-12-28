@@ -13,7 +13,7 @@ from .scope import (
     CODE_EXTS,
     CONFIG_EXTS,
     MODEL_EXTS,
-    detect_ai_sdks_in_text,
+    detect_ai_sdk_hits,
     format_excluded_dirs,
     is_docker_like_file,
     is_env_like_file,
@@ -234,11 +234,16 @@ def _infer_mcp_capabilities(cfg: dict[str, Any]) -> list[str]:
     return sorted(caps)
 
 
-def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str, Any]:
+def generate_abom(
+    repo: Path,
+    exclude_dirs: set[Path] | None = None,
+    ignore_files: set[str] | None = None,
+) -> dict[str, Any]:
     repo = repo.resolve()
     if not repo.is_dir():
         raise FileNotFoundError(f"Repository path not found: {repo}")
 
+    skip_files = GOVERNANCE_FILES | (ignore_files or set())
     ai_sdks: dict[str, list[dict[str, Any]]] = {}
     models_seen: dict[str, list[str]] = {}
     external_hosts: dict[str, list[str]] = {}
@@ -279,7 +284,7 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
             or name_l.startswith("requirements-")
         )
-        if not scannable or rel in GOVERNANCE_FILES:
+        if not scannable or rel in skip_files:
             continue
 
         txt = safe_read_text(full, skipped_large=skipped_large_files, rel=rel)
@@ -302,9 +307,17 @@ def generate_abom(repo: Path, exclude_dirs: set[Path] | None = None) -> dict[str
             or name_l in {"requirements.txt", "pyproject.toml", "package.json"}
             or name_l.startswith("requirements-")
         ):
-            for sdk in sorted(detect_ai_sdks_in_text(rel, txt)):
+            for sdk, line_no in sorted(detect_ai_sdk_hits(rel, txt).items()):
+                raw_line = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ""
+                line_sha = hashlib.sha256(raw_line.encode("utf-8")).hexdigest() if raw_line else ""
                 # Keep ALL SDK occurrences in data (never silently drop after 10)
-                ai_sdks.setdefault(sdk, []).append({"file": rel, "sha256": get_hash(), "scope": path_scope})
+                ai_sdks.setdefault(sdk, []).append({
+                    "file": rel,
+                    "line": line_no,
+                    "sha256": get_hash(),
+                    "line_sha256": line_sha,
+                    "scope": path_scope,
+                })
 
         for m in MODEL_ID_RE.finditer(txt):
             mid = (m.group(1) or m.group(2) or "").lower()

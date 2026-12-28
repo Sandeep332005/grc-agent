@@ -15,9 +15,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import grc_agent
+from grc_agent.abom import generate_abom
 from grc_agent.cli import main as cli_main
 from grc_agent.collect import DEFAULT_CATALOG, collect_evidence
-from grc_agent.crosscheck import run_crosscheck
+from grc_agent.crosscheck import render_crosscheck_markdown, run_crosscheck
 from grc_agent.report import build_sarif
 from grc_agent.scope import git_info
 from grc_agent.validate import validate_findings
@@ -72,6 +73,10 @@ class TestDeniedVendorsNeverDisclosed(Base):
     def test_real_disclosures_still_pass(self) -> None:
         for policy in (
             "## Vendors we do not use\n\n- Groq\n\n## Sub-processors\n\n- OpenAI\n",
+            "| Vendor | Data Handling |\n| --- | --- |\n| OpenAI | No training on your data |\n",
+            "| Vendor | Data Handling |\n| --- | --- |\n| OpenAI | Not used for model training; zero data retention |\n",
+            "- OpenAI (no data retention)\n",
+            "| Vendor | AI Provider |\n| --- | --- |\n| OpenAI | Chat completions |\n\nWe never send personal data to OpenAI for training.\n",
             "We do not sell your data.\n\n- OpenAI\n",
             "# Do Not Sell or Share My Personal Information\n\n- OpenAI\n",
             "These providers do not use your data for training:\n\n- OpenAI\n",
@@ -81,6 +86,42 @@ class TestDeniedVendorsNeverDisclosed(Base):
                 v, blocking = self.verdicts({**OPENAI, "PRIVACY.md": policy})
                 self.assertEqual(v["openai"], "DISCLOSED")
                 self.assertFalse(blocking)
+
+    def test_table_vendor_denials_and_mixed_disclose_deny_contradictions_still_block(self) -> None:
+        for table_denial in (
+            "| Vendor | Status |\n| --- | --- |\n| OpenAI | Not used |\n",
+            "| Vendor | Status |\n| --- | --- |\n| OpenAI | No longer used; no training |\n",
+        ):
+            with self.subTest(policy=table_denial):
+                v, blocking = self.verdicts({**OPENAI, "PRIVACY.md": table_denial})
+                self.assertEqual(v["openai"], "NEGATED_CONTRADICTION")
+                self.assertTrue(blocking)
+
+        mixed_repo = self.write({
+            **OPENAI,
+            "PRIVACY.md": "## Sub-processors\n\n- OpenAI\n\n## Legacy\n\nWe do not use OpenAI.\n",
+        })
+        rep = run_crosscheck(mixed_repo)
+        by_v = {r["vendor"]: r for r in rep["results"]}
+        self.assertEqual(by_v["openai"]["verdict"], "NEEDS_REVIEW")
+        self.assertTrue(rep["has_blocking_gaps"])
+        self.assertEqual(len(by_v["openai"]["policy_citations"]), 2)
+
+        wp = self.tmp / "mixed-waiver.json"
+        wp.write_text(json.dumps({
+            "schema": "grc-agent.waivers/v1",
+            "waivers": [{
+                "vendor": "openai",
+                "kind": "EXCEPTION",
+                "justification": "Reviewed conflicting section wording pending doc cleanup.",
+                "approver": "sec-lead",
+                "expires_at": "2027-06-01",
+                "allow_negated_override": True,
+            }],
+        }))
+        w_rep = run_crosscheck(mixed_repo, waivers_path=wp, today=__import__("datetime").date(2026, 12, 1))
+        self.assertEqual({r["vendor"]: r["verdict"] for r in w_rep["results"]}["openai"], "WAIVED_NEGATED")
+        self.assertFalse(w_rep["has_blocking_gaps"])
 
 
 class TestSdkCoverage(Base):
@@ -108,6 +149,47 @@ class TestSdkCoverage(Base):
         v, _ = self.verdicts({"package.json": deps, "PRIVACY.md": "We use Stripe.\n"})
         self.assertEqual(set(v), {"aws_bedrock", "groq"})
 
+    def test_huggingface_hub_download_vs_inference_client(self) -> None:
+        v_dl, b_dl = self.verdicts({
+            "src/dl.py": "from huggingface_hub import hf_hub_download\n",
+            "requirements.txt": "huggingface-hub==0.28.0\n",
+            "PRIVACY.md": "We use Stripe.\n",
+        })
+        self.assertEqual(v_dl, {"huggingface": "MODEL_DOWNLOAD"})
+        self.assertFalse(b_dl)
+
+        v_inf, b_inf = self.verdicts({
+            "src/inf.py": "import os\nfrom huggingface_hub import InferenceClient\n",
+            "PRIVACY.md": "We use Stripe.\n",
+        })
+        self.assertEqual(v_inf, {"huggingface": "UNDISCLOSED_RUNTIME"})
+        self.assertTrue(b_inf)
+
+        v_mix, b_mix = self.verdicts({
+            "requirements.txt": "huggingface-hub==0.28.0\n",
+            "src/dl.py": "from huggingface_hub import hf_hub_download\n",
+            "src/inf.py": "import os\nfrom huggingface_hub import InferenceClient\n",
+            "PRIVACY.md": "We use Stripe.\n",
+        })
+        self.assertEqual(v_mix, {"huggingface": "UNDISCLOSED_RUNTIME"})
+        self.assertTrue(b_mix)
+
+        rep = run_crosscheck(self.write({
+            "src/inf.py": "import os\nfrom huggingface_hub import InferenceClient\n",
+            "PRIVACY.md": "We use Stripe.\n",
+        }))
+        cite = rep["results"][0]["code_citations"][0]
+        self.assertEqual(cite["line"], 2)
+        self.assertTrue(cite["line_sha256"])
+        self.assertNotIn("l:``", render_crosscheck_markdown(rep))
+
+    def test_legacy_abom_without_line_hash_renders_cleanly(self) -> None:
+        repo = self.write({"src/a.py": "import openai\n", "PRIVACY.md": "We use Stripe.\n"})
+        abom = generate_abom(repo)
+        abom["ai_sdks"]["openai"][0].pop("line_sha256", None)
+        md = render_crosscheck_markdown(run_crosscheck(repo, abom=abom))
+        self.assertNotIn("l:``", md)
+
 
 class TestBaselineAndOwnFiles(Base):
     def test_regenerated_baseline_and_require_named(self) -> None:
@@ -128,9 +210,25 @@ class TestBaselineAndOwnFiles(Base):
 
     def test_waivers_and_own_report_are_not_scanned_as_code(self) -> None:
         waivers = json.dumps({"waivers": [{"host": "openrouter.ai"}]})
-        repo = self.write({"a.py": "x = 1\n", "PRIVACY.md": "Hi.\n", "grc-waivers.json": waivers, "crosscheck.json": '{"h": "openrouter.ai"}'})
+        repo = self.write({
+            "a.py": "x = 1\n",
+            "PRIVACY.md": "Hi.\n",
+            "grc-waivers.json": waivers,
+            "compliance/custom-waivers.json": waivers,
+            "ops/xc.json": '{"project_type": "saas", "waivers_file": "compliance/custom-waivers.json", "note": "openrouter.ai"}',
+            "crosscheck.json": '{"h": "openrouter.ai"}',
+        })
         out = repo / "crosscheck.json"
-        self.assertEqual(cli_main(["crosscheck", str(repo), "-o", str(out), "--md-out", str(repo / "x.md"), "--fail-on-undisclosed"]), 0)
+        self.assertEqual(
+            cli_main([
+                "crosscheck", str(repo),
+                "--config", str(repo / "ops/xc.json"),
+                "-o", str(out),
+                "--md-out", str(repo / "x.md"),
+                "--fail-on-undisclosed",
+            ]),
+            0,
+        )
         self.assertEqual(json.loads(out.read_text())["excluded_dirs"], ["crosscheck.json"])
 
 
@@ -162,6 +260,9 @@ class TestPackagingAndValidator(Base):
     def test_catalog_ships_inside_package(self) -> None:
         self.assertEqual(DEFAULT_CATALOG.parent.parent, Path(grc_agent.__file__).resolve().parent)
         self.assertIn(f'version = "{grc_agent.__version__}"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        df_txt = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("git", df_txt)
+        self.assertIn("safe.directory", df_txt)
 
     def test_malformed_findings_are_downgraded_not_crashing(self) -> None:
         ev = {"controls": [{"control_id": "IAM-01"}]}
@@ -223,6 +324,14 @@ class TestActionOnPullRequest(Base):
         self.assertIn("-X PATCH repos/o/r/issues/comments/42", log.read_text())
         self.assertNotIn("pr comment", log.read_text())
         self.assertTrue((self.tmp / "out" / "pr-comment.md").read_text().startswith("<!-- grc-agent:crosscheck -->"))
+        self.assertIn('(.body // \\"\\")', self.script)
+        # If PATCH fails (e.g. insufficient permission on existing comment), fall back to creating a fresh comment
+        stub_fail = self.write({"gh": '#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *--paginate*) echo "99";; *-X\\ PATCH*) exit 1;; esac\n'})
+        (stub_fail / "gh").chmod(0o755)
+        log.write_text("")
+        env_fail = {"PATH": f"{stub_fail}{os.pathsep}{os.environ['PATH']}", "GH_LOG": str(log), "INPUT_COMMENT_PR": "true"}
+        self.assertEqual(self.run_action(**env_fail).returncode, 0)
+        self.assertIn("pr comment 7", log.read_text())
 
 
 if __name__ == "__main__":

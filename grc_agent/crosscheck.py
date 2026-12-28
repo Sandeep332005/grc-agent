@@ -122,6 +122,8 @@ SDK_TO_VENDOR_INFO: dict[str, tuple[str, str]] = {
     "together": ("together", "ai_api"),
     "fireworks": ("fireworks", "ai_api"),
     "deepseek": ("deepseek", "ai_api"),
+    "huggingface_hub": ("huggingface", "model_download"),
+    "huggingface_inference": ("huggingface", "ai_api"),
     "replicate": ("replicate", "ai_api"),
     "litellm": ("litellm", "ai_proxy"),
     "portkey_ai": ("portkey", "ai_proxy"),
@@ -162,6 +164,10 @@ SENTENCE_NEGATION_RE = re.compile(
 # Qualified negation markers downgrade from hard NEGATED_CONTRADICTION -> NEEDS_REVIEW (never DISCLOSED!).
 QUALIFIED_NEGATION_RE = re.compile(
     r"""(?i)\b(for\s+(?:model\s+)?training|to\s+train|for\s+ads?|for\s+advertising|without\s+(?:your\s+)?(?:explicit\s+)?consent|unless\s+you\s+(?:opt[\s-]in|enable|consent|configure))\b"""
+)
+# Data-handling assurances inside an affirmative table row or list item (e.g. "| OpenAI | No training on your data |").
+DATA_ASSURANCE_RE = re.compile(
+    r"""(?i)\b(no\s+(?:model\s+)?training|do(?:es)?\s+not\s+train(?:\s+on)?|never\s+train|not\s+used?\s+(?:(?:your|customer)\s+data\s+)?(?:for|to)\s+(?:model\s+)?train(?:ing)?|zero(?:[\s-]+data)?\s+retention|no\s+(?:data\s+)?retention|not\s+retained|never\s+retained|opt[\s-]out\s+of\s+training)\b"""
 )
 # Explicit affirmative statement forms required for prose DISCLOSED (outside tables/lists).
 AFFIRMATIVE_PRE_RE = re.compile(
@@ -292,6 +298,14 @@ def host_to_vendor(host: str) -> str:
     return h
 
 
+def _has_block_negation(blk: dict[str, Any]) -> bool:
+    """Return True if a block contains negation not solely expressing a table/list training or retention assurance."""
+    text = blk["text"]
+    if blk["kind"] in {"table", "list"} and not blk.get("negated_context"):
+        text = DATA_ASSURANCE_RE.sub(" ", text)
+    return bool(SENTENCE_NEGATION_RE.search(text))
+
+
 def _classify_vendor_mentions(
     policy_text: str,
     vendor: str,
@@ -324,7 +338,7 @@ def _classify_vendor_mentions(
             if not m:
                 continue
 
-            has_neg = bool(SENTENCE_NEGATION_RE.search(blk["text"]))
+            has_neg = _has_block_negation(blk)
             has_qual = bool(QUALIFIED_NEGATION_RE.search(blk["text"]))
             before_match = blk["text"][:m.start()]
             has_aff = bool(AFFIRMATIVE_PRE_RE.search(before_match))
@@ -360,7 +374,7 @@ def _find_category_disclosure(policy_sources: list[dict[str, Any]], categories: 
         for blk in blocks:
             if blk["kind"] == "heading":
                 continue
-            if blk.get("negated_context") or SENTENCE_NEGATION_RE.search(blk["text"]):
+            if blk.get("negated_context") or _has_block_negation(blk):
                 continue
             for cat in sorted(categories):
                 pat = CATEGORY_PATTERNS.get(cat)
@@ -644,16 +658,6 @@ def run_crosscheck(
     tool_git = git_info(Path(__file__).resolve().parent.parent)
     now_utc = dt.datetime.now(dt.timezone.utc)
     ref_today = today or now_utc.date()
-    abom_data = abom or generate_abom(repo, exclude_dirs=exclude_dirs)
-    policy_sources = _load_policy_sources(
-        repo,
-        git["commit"],
-        extra_policies=all_extra_policies,
-        policy_urls=all_policy_urls,
-        exclude_dirs=exclude_dirs,
-        discover_repo_policies=not use_strict,
-    )
-    privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
 
     wp = waivers_path
     if wp is None:
@@ -663,6 +667,27 @@ def run_crosscheck(
             wp = cand if cand.is_file() else None
         elif (repo / "grc-waivers.json").is_file():
             wp = repo / "grc-waivers.json"
+
+    ignore_files: set[str] = set()
+    for gp in (config_path, wp):
+        if gp is not None:
+            try:
+                gpr = gp.resolve()
+                if repo in gpr.parents:
+                    ignore_files.add(gpr.relative_to(repo).as_posix())
+            except OSError:
+                continue
+
+    abom_data = abom or generate_abom(repo, exclude_dirs=exclude_dirs, ignore_files=ignore_files)
+    policy_sources = _load_policy_sources(
+        repo,
+        git["commit"],
+        extra_policies=all_extra_policies,
+        policy_urls=all_policy_urls,
+        exclude_dirs=exclude_dirs,
+        discover_repo_policies=not use_strict,
+    )
+    privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
 
     waivers_doc = json.loads(wp.read_text(encoding="utf-8")) if wp is not None else None
     secret = hmac_secret if hmac_secret is not None else os.environ.get("GRC_WAIVER_SECRET")
@@ -700,7 +725,7 @@ def run_crosscheck(
             continue
         vendor, sdk_category = sdk_info
         existing = vendors_in_code.get(vendor)
-        if existing and existing["runtime"]:
+        if existing and existing["runtime"] and (sdk_category == "model_download" or sdk_category in existing["categories"]):
             continue
         rt_ref = next((r for r in refs if r.get("scope", "runtime") in {"runtime", "unknown"}), None)
         chosen = rt_ref or refs[0]
@@ -719,9 +744,9 @@ def run_crosscheck(
             "host": sdk_host,
             "category": sdk_category,
             "file": chosen["file"],
-            "line": 1,
+            "line": chosen.get("line", 1),
             "sha256": chosen.get("sha256", ""),
-            "line_sha256": "",
+            "line_sha256": chosen.get("line_sha256", ""),
             "scope": scope_tag,
             "confidence": "medium",
             "region": None,
@@ -760,7 +785,8 @@ def run_crosscheck(
         is_fp_or_byok = vendor in first_party or vendor in byok
         if has_runtime and not is_fp_or_byok and ({"ai_api", "ai_proxy"} & info["categories"]):
             has_runtime_external_ai = True
-        sample_cites = (info["runtime"] + info["other"] + info["non_runtime"])[:4]
+        rt_cites = sorted(info["runtime"], key=lambda o: 1 if o.get("category") == "model_download" else 0)
+        sample_cites = (rt_cites + info["other"] + info["non_runtime"])[:4]
 
         aff_hits: list[dict[str, Any]] = []
         rev_hits: list[dict[str, Any]] = []
@@ -799,6 +825,14 @@ def run_crosscheck(
             else:
                 verdict = "UNKNOWN_HOST"
                 note = "Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service)."
+        elif neg_hits and aff_hits and has_runtime:
+            neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
+            if neg_waiver is not None:
+                verdict = "WAIVED_NEGATED"
+                note = f"Reviewed exception overriding conflicting disclosure/denial (approved by {neg_waiver['approver']}, expires {neg_waiver['expires_at']}): {neg_waiver['justification']}"
+            else:
+                verdict = "NEEDS_REVIEW"
+                note = "Possible internal policy contradiction: vendor appears in an affirmative disclosure and also in a direct denial; clarify policy wording or waive with allow_negated_override."
         elif neg_hits and has_runtime and not aff_hits:
             neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
             if neg_waiver is not None:
@@ -882,7 +916,11 @@ def run_crosscheck(
                 }
                 for c in sample_cites
             ],
-            "policy_citations": (aff_hits or neg_hits or rev_hits or ([cat_hit] if cat_hit else []))[:3],
+            "policy_citations": (
+                [aff_hits[0], neg_hits[0], *aff_hits[1:2]]
+                if (aff_hits and neg_hits)
+                else (aff_hits or neg_hits or rev_hits or ([cat_hit] if cat_hit else []))
+            )[:3],
             "waiver": valid_waiver or bad_waiver,
         })
 
@@ -951,6 +989,12 @@ def run_crosscheck(
     }
 
 
+def _format_code_cite(c: dict[str, Any]) -> str:
+    lsha = c.get("line_sha256", "")[:8]
+    hashes = f"f:`{c['sha256'][:8]}` l:`{lsha}`" if lsha else f"f:`{c['sha256'][:8]}`"
+    return f"`{c['file']}:{c['line']}` ({hashes})"
+
+
 def render_crosscheck_markdown(report: dict[str, Any]) -> str:
     s = report.get("summary", {})
     ex_dirs = report.get("excluded_dirs", [])
@@ -979,10 +1023,7 @@ def render_crosscheck_markdown(report: dict[str, Any]) -> str:
         "| :--- | :--- | :---: | :---: | :--- | :--- | :--- |",
     ]
     for r in report.get("results", []):
-        cc = "<br>".join(
-            f"`{c['file']}:{c['line']}` (f:`{c['sha256'][:8]}` l:`{c.get('line_sha256', '')[:8]}`)"
-            for c in r.get("code_citations", [])[:2]
-        ) or "—"
+        cc = "<br>".join(_format_code_cite(c) for c in r.get("code_citations", [])[:2]) or "—"
         pc = "<br>".join(
             f"`{p['policy']}:{p['line']}` (`{p['sha256'][:8]}`)"
             for p in r.get("policy_citations", [])[:2]

@@ -192,9 +192,9 @@ runs:
           BODY="${INPUT_OUT_DIR}/pr-comment.md"
           python3 -I -c 'import sys; t = open(sys.argv[1], encoding="utf-8").read(); n = 60000; print(sys.argv[2] + "\n" + t[:n] + ("\n\n_Truncated; see the job summary._" if len(t) > n else ""))' "${INPUT_OUT_DIR}/crosscheck.md" "${MARKER}" > "${BODY}"
           API="repos/${GITHUB_REPOSITORY}/issues"
-          CID="$(gh api --paginate "${API}/${PR_NUMBER}/comments" --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"${MARKER}\"))) | .id" | tail -n 1)" || CID=""
+          CID="$(gh api --paginate "${API}/${PR_NUMBER}/comments" --jq ".[] | select(((.body // \"\") | startswith(\"${MARKER}\"))) | .id" | tail -n 1)" || CID=""
           if [ -n "${CID}" ]; then
-            gh api -X PATCH "${API}/comments/${CID}" -F "body=@${BODY}" >/dev/null || echo "::warning::Could not update PR comment"
+            gh api -X PATCH "${API}/comments/${CID}" -F "body=@${BODY}" >/dev/null || gh pr comment "${PR_NUMBER}" --body-file "${BODY}" || echo "::warning::Could not update PR comment (needs pull-requests: write; fork PRs get a read-only token)"
           else
             gh pr comment "${PR_NUMBER}" --body-file "${BODY}" || echo "::warning::Could not post PR comment (needs pull-requests: write; fork PRs get a read-only token)"
           fi

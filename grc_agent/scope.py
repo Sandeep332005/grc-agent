@@ -102,6 +102,8 @@ AI_PKG_NAMES = (
     "together",
     "fireworks",
     "deepseek",
+    "huggingface_hub",
+    "huggingface-hub",
     "replicate",
     "litellm",
     "portkey_ai",
@@ -164,6 +166,7 @@ BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent(?:-runtime)?)?\b"
 BEDROCK_CLIENT_CALL_RE = re.compile(
     r"""(?i)\bclient\s*\(\s*(?:service_name\s*=\s*)?['"]bedrock(?:-runtime|-agent(?:-runtime)?)?['"]"""
 )
+HF_INFERENCE_RE = re.compile(r"\b(?:Async)?InferenceClient\b")
 
 
 def is_env_like_file(name_l: str) -> bool:
@@ -231,14 +234,34 @@ def _normalize_ai_name(raw: str) -> str:
         return "google.genai"
     if r == "google_generativeai":
         return "google.generativeai"
+    if r == "huggingface_hub":
+        return "huggingface_hub"
     return r
 
 
-def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
-    """Detect real AI SDK imports or manifest dependencies (ignores comments/prose strings)."""
+def _line_of_offset(txt: str, offset: int) -> int:
+    return txt.count("\n", 0, max(0, offset)) + 1
+
+
+def _record_sdk_hit(hits: dict[str, int], sdk: str, line_no: int) -> None:
+    if sdk not in hits or line_no < hits[sdk]:
+        hits[sdk] = max(1, line_no)
+
+
+def _find_token_line(raw_lines: list[str], pkg: str) -> int:
+    pats = {pkg.lower(), pkg.lower().replace("_", "-")}
+    for idx, line in enumerate(raw_lines, start=1):
+        low = line.lower()
+        if any(p in low for p in pats):
+            return idx
+    return 1
+
+
+def detect_ai_sdk_hits(rel: str, txt: str) -> dict[str, int]:
+    """Detect real AI SDK imports or manifest dependencies with 1-based line numbers (ignores comments/prose strings)."""
     name_l = Path(rel).name.lower()
     ext = Path(rel).suffix.lower()
-    found: set[str] = set()
+    hits: dict[str, int] = {}
 
     if name_l in {"requirements.txt", "pyproject.toml", "package.json"} or name_l.startswith("requirements-"):
         for m in MANIFEST_DEP_RE.finditer(txt):
@@ -255,8 +278,8 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             if norm == "boto3":
                 # boto3 alone in requirements.txt/pyproject.toml is generic AWS (e.g. S3); detect Bedrock in code
                 continue
-            found.add(norm)
-        return found
+            _record_sdk_hit(hits, norm, _line_of_offset(txt, m.start()))
+        return hits
 
     if ext in {".py", ".ipynb"}:
         py_txt = txt
@@ -274,28 +297,43 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             except (ValueError, TypeError):
                 pass
         for m in PY_FROM_RE.finditer(py_txt):
-            found.add(_normalize_ai_name(m.group(1)))
-        if PY_FROM_GOOGLE_GENAI_RE.search(py_txt):
-            found.add("google.genai")
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(py_txt, m.start()))
+        for m in PY_FROM_GOOGLE_GENAI_RE.finditer(py_txt):
+            _record_sdk_hit(hits, "google.genai", _line_of_offset(py_txt, m.start()))
         for m in PY_IMPORT_LINE_RE.finditer(py_txt):
+            line_no = _line_of_offset(py_txt, m.start())
             for tok in PY_PKG_TOK_RE.finditer(m.group(1)):
-                found.add(_normalize_ai_name(tok.group(1)))
-        if "boto3" in found and not BEDROCK_HINT_RE.search(py_txt):
+                _record_sdk_hit(hits, _normalize_ai_name(tok.group(1)), line_no)
+        if "boto3" in hits and not BEDROCK_HINT_RE.search(py_txt):
             # Generic boto3 (S3/SQS/DynamoDB) without Bedrock reference is not an AI Bedrock client
-            found.discard("boto3")
-        elif BEDROCK_CLIENT_CALL_RE.search(py_txt):
-            found.add("boto3")
+            hits.pop("boto3", None)
+        else:
+            bm = BEDROCK_CLIENT_CALL_RE.search(py_txt)
+            if bm:
+                _record_sdk_hit(hits, "boto3", _line_of_offset(py_txt, bm.start()))
+        if "huggingface_hub" in hits:
+            hm = HF_INFERENCE_RE.search(py_txt)
+            if hm:
+                _record_sdk_hit(hits, "huggingface_inference", _line_of_offset(py_txt, hm.start()))
+        if ext == ".ipynb" and hits:
+            raw_lines = txt.splitlines()
+            hits = {sdk: _find_token_line(raw_lines, sdk) for sdk in hits}
     elif ext in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte"}:
         for m in JS_FROM_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1)))
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(txt, m.start()))
         for m in JS_DYN_IMPORT_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1)))
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(txt, m.start()))
     elif ext in {".go", ".rs", ".java", ".kt", ".kts", ".cs"}:
         for m in MULTI_LANG_IMPORT_RE.finditer(txt):
             raw_pkg = m.group(1) or m.group(2)
             if raw_pkg:
-                found.add(_normalize_ai_name(raw_pkg))
-    return found
+                _record_sdk_hit(hits, _normalize_ai_name(raw_pkg), _line_of_offset(txt, m.start()))
+    return hits
+
+
+def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
+    """Detect real AI SDK imports or manifest dependencies (ignores comments/prose strings)."""
+    return set(detect_ai_sdk_hits(rel, txt))
 
 
 def is_canonical_policy_doc(rel: str, kind: str) -> bool:
