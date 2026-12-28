@@ -1,22 +1,22 @@
 # Governance, workflow, waiver, baseline, and policy files require code-owner review.
-# Replace @OWNER with your security team or maintainer handle (e.g., @org/security).
-/.github/CODEOWNERS @OWNER
-/.github/workflows/ @OWNER
-/action.yml @OWNER
-/.crosscheck.json @OWNER
-/grc-waivers.json @OWNER
-/*baseline*.json @OWNER
-/PRIVACY* @OWNER
-/privacy* @OWNER
-/SUBPROCESSORS.md @OWNER
-/subprocessors.md @OWNER
-/sub-processors.md @OWNER
-/subprocessor.md @OWNER
-/vendors.md @OWNER
-/dpa.md @OWNER
-/dpdp.md @OWNER
-/data-privacy.md @OWNER
-/data_privacy.md @OWNER
-/tos-privacy.md @OWNER
-/SECURITY* @OWNER
-/security* @OWNER
+# When copying to your own repo, replace @Sandeep332005 with your security team or maintainer handle (e.g., @org/security).
+/.github/CODEOWNERS @Sandeep332005
+/.github/workflows/ @Sandeep332005
+/action.yml @Sandeep332005
+/.crosscheck.json @Sandeep332005
+/grc-waivers.json @Sandeep332005
+/*baseline*.json @Sandeep332005
+/PRIVACY* @Sandeep332005
+/privacy* @Sandeep332005
+/SUBPROCESSORS.md @Sandeep332005
+/subprocessors.md @Sandeep332005
+/sub-processors.md @Sandeep332005
+/subprocessor.md @Sandeep332005
+/vendors.md @Sandeep332005
+/dpa.md @Sandeep332005
+/dpdp.md @Sandeep332005
+/data-privacy.md @Sandeep332005
+/data_privacy.md @Sandeep332005
+/tos-privacy.md @Sandeep332005
+/SECURITY* @Sandeep332005
+/security* @Sandeep332005

@@ -19,6 +19,11 @@ classifiers = [
   "Topic :: Security",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Sandeep332005/grc-agent"
+Repository = "https://github.com/Sandeep332005/grc-agent"
+Issues = "https://github.com/Sandeep332005/grc-agent/issues"
+
 [project.scripts]
 grc-agent = "grc_agent.cli:main"
 

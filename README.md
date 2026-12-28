@@ -1,10 +1,14 @@
+<p align="center">
+  <img src="assets/grc-agent-logo.jpg" alt="grc-agent" width="760">
+</p>
+
 # grc-agent
 
 **Your PR added an AI vendor your privacy policy doesn't mention.**
 
 `crosscheck` catches silent drift between your code and `PRIVACY.md` / `SUBPROCESSORS.md` / `SECURITY.md` at pull-request time, citing both the code line and policy line with commit and SHA-256 hashes. **The scanner makes no network calls by default** *(opt-in `--policy-url https://...` fetches a public policy doc; PR comments and SARIF uploads send findings to GitHub when enabled)*.
 
-> **Pre-release notice:** `grc-agent` is **not** published on PyPI yet. Install from this repository only (do not run `uvx grc-agent` or `pip install grc-agent` until published and the name is reserved).
+> **PyPI (`0.1.0`):** Published at [`pypi.org/project/grc-agent`](https://pypi.org/project/grc-agent/0.1.0/). Run zero-install via `uvx grc-agent` or `pip install grc-agent`.
 
 ## Blocked PR Example (Reproducible Exit Code `10`)
 
@@ -20,17 +24,21 @@ In [`examples/pr-demo`](examples/pr-demo):
 - **`huggingface`** (`evals/bench_hf.py:1`) → **`UNDISCLOSED_NON_RUNTIME`** (non-blocking eval-only ref)
 - Prose-vs-CI checks (`SECURITY.md:3`): `automated_scanning` vs `SOC-03=FAIL`, `least_privilege` vs `IAM-01=FAIL` (`PARTIAL`, human review only).
 
-## Quickstart (Source Install Only)
+## Quickstart
 
 Core CLI supports Python `3.9+` stdlib only; `action.yml` requires Python `3.11+` for `PYTHONSAFEPATH=1` isolation.
 
 ```bash
-python3 -m pip install .
-# or straight from checkout:
-python3 -m grc_agent crosscheck . \
+# Run directly from PyPI via uvx (zero install)
+uvx grc-agent crosscheck . \
   --fail-on-undisclosed \
   --md-out=crosscheck.md \
   --sarif-out=grc-agent.sarif
+
+# Or install via pip / from source
+python3 -m pip install grc-agent
+# From local checkout:
+python3 -m grc_agent crosscheck . --fail-on-undisclosed
 ```
 
 Container run (`Dockerfile` uses tag `python:3.12-slim`; pin to a verified `@sha256:...` digest via `docker buildx imagetools inspect python:3.12-slim` before production use):
@@ -49,7 +57,7 @@ docker run --rm -v "$PWD:/repo:ro" grc-agent crosscheck /repo
   - Loads `.crosscheck.json`, `grc-waivers.json`, and any baseline **strictly from base**, writing safe defaults when absent on base so a PR cannot add its own first `.crosscheck.json` or waiver.
   - Uses `git diff --quiet <base_sha> HEAD` (shallow-safe) to flag governance edits.
 - **Required in your own repository:** `.github/CODEOWNERS` in *this* repo protects only *this* repo. In your repo:
-  - Copy and customize `.github/CODEOWNERS` (replacing `@OWNER`) to cover `.github/CODEOWNERS`, `.github/workflows/`, `action.yml`, `.crosscheck.json`, `grc-waivers.json`, any baseline file (`*baseline*.json`), and root privacy/subprocessor/security policies (`PRIVACY*`, `SUBPROCESSORS.md`, `SECURITY*`, etc., plus any paths listed in `policy_files`).
+  - Copy and customize `.github/CODEOWNERS` (replacing `@Sandeep332005`) to cover `.github/CODEOWNERS`, `.github/workflows/`, `action.yml`, `.crosscheck.json`, `grc-waivers.json`, any baseline file (`*baseline*.json`), and root privacy/subprocessor/security policies (`PRIVACY*`, `SUBPROCESSORS.md`, `SECURITY*`, etc., plus any paths listed in `policy_files`).
   - Turn on branch protection: **Require a status check to pass before merging** (select this job), **Require review from Code Owners**, and **Do not allow bypassing the above settings** (block admin bypass — `CODEOWNERS` alone only requests reviews).
   - For live scratch-repo verification: use a separate **public organization repository** calling this action with `fail-on-undisclosed: "true"` (personal repos lack merge queues, and private repos need GitHub Enterprise Cloud; keep the `merge_group` trigger so merge-queue checks report status) and open test PRs from a **second GitHub account** (GitHub blocks approving your own PR). This repo's own CI stays report-only on self-scan because `abom.py`/`crosscheck.py` contain detector pattern literals, and smoke-verifies `action.yml` plus exit `10` on `examples/pr-demo`. Note that `push` events have no `base_ref`, so PR base-branch protection applies only on `pull_request` and `merge_group`.
 
@@ -66,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: <owner>/grc-agent@<pinned-40-char-sha>
+      - uses: Sandeep332005/grc-agent@<pinned-40-char-sha>
         with:
           project-type: saas # fallback only when base-branch .crosscheck.json is absent
           fail-on-undisclosed: "true"
