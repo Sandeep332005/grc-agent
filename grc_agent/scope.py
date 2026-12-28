@@ -481,7 +481,7 @@ def iter_repo_files(
                 rel_d = cand.relative_to(repo).as_posix()
             except ValueError:
                 continue
-            if _is_under_excluded(rel_d, excluded_prefixes):
+            if rel_d == "grc-audit-out" or _is_under_excluded(rel_d, excluded_prefixes):
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs

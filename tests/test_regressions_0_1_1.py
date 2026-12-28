@@ -231,6 +231,17 @@ class TestBaselineAndOwnFiles(Base):
         )
         self.assertEqual(json.loads(out.read_text())["excluded_dirs"], ["crosscheck.json"])
 
+    def test_untracked_root_grc_audit_out_ignored_even_with_custom_out_dir(self) -> None:
+        repo = self.write({
+            "src/a.py": "x = 1\n",
+            "grc-audit-out/abom.json": '{"ai_sdks": {"openai": []}}\n',
+            "grc-audit-out/leak.py": 'U = "https://openrouter.ai/api"\n',
+        })
+        ev = collect_evidence(repo, exclude_dirs={self.tmp / "other-out"})
+        ai02 = next(c["status"] for c in ev["controls"] if c["control_id"] == "AI-02")
+        self.assertEqual(ai02, "UNKNOWN")
+        self.assertEqual(generate_abom(repo, exclude_dirs={self.tmp / "other-out"})["host_occurrences"], [])
+
 
 class TestGitHandling(Base):
     def test_monorepo_subdir_keeps_commit_and_tracked_dist(self) -> None:
