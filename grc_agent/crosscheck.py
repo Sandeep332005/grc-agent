@@ -105,6 +105,14 @@ SDK_TO_VENDOR_INFO: dict[str, tuple[str, str]] = {
     "google_ai": ("google_ai", "ai_api"),
     "langchain_google_vertexai": ("google_ai", "ai_api"),
     "aws_bedrock": ("aws_bedrock", "ai_api"),
+    "langchain_google_genai": ("google_ai", "ai_api"),
+    "langchain_groq": ("groq", "ai_api"),
+    "langchain_mistralai": ("mistral", "ai_api"),
+    "langchain_cohere": ("cohere", "ai_api"),
+    "langchain_together": ("together", "ai_api"),
+    "langchain_fireworks": ("fireworks", "ai_api"),
+    "azure_openai": ("azure_openai", "ai_api"),
+    "perplexity": ("perplexity", "ai_api"),
     "langchain_aws": ("aws_bedrock", "ai_api"),
     "boto3": ("aws_bedrock", "ai_api"),
     "azure_ai_inference": ("azure_ai_inference", "ai_api"),
@@ -114,6 +122,8 @@ SDK_TO_VENDOR_INFO: dict[str, tuple[str, str]] = {
     "together": ("together", "ai_api"),
     "fireworks": ("fireworks", "ai_api"),
     "deepseek": ("deepseek", "ai_api"),
+    "huggingface_hub": ("huggingface", "model_download"),
+    "huggingface_inference": ("huggingface", "ai_api"),
     "replicate": ("replicate", "ai_api"),
     "litellm": ("litellm", "ai_proxy"),
     "portkey_ai": ("portkey", "ai_proxy"),
@@ -129,6 +139,7 @@ SDK_TO_VENDOR_INFO: dict[str, tuple[str, str]] = {
     "sentry_sdk": ("sentry", "telemetry"),
     "posthog": ("posthog", "telemetry"),
     "langfuse": ("langfuse", "telemetry"),
+    "langsmith": ("langsmith", "telemetry"),
 }
 SDK_TO_VENDOR: dict[str, str] = {k: v[0] for k, v in SDK_TO_VENDOR_INFO.items()}
 
@@ -154,10 +165,19 @@ SENTENCE_NEGATION_RE = re.compile(
 QUALIFIED_NEGATION_RE = re.compile(
     r"""(?i)\b(for\s+(?:model\s+)?training|to\s+train|for\s+ads?|for\s+advertising|without\s+(?:your\s+)?(?:explicit\s+)?consent|unless\s+you\s+(?:opt[\s-]in|enable|consent|configure))\b"""
 )
+# Data-handling assurances inside an affirmative table row or list item (e.g. "| OpenAI | No training on your data |").
+DATA_ASSURANCE_RE = re.compile(
+    r"""(?i)\b(no\s+(?:model\s+)?training|do(?:es)?\s+not\s+train(?:\s+on)?|never\s+train|not\s+used?\s+(?:(?:your|customer)\s+data\s+)?(?:for|to)\s+(?:model\s+)?train(?:ing)?|zero(?:[\s-]+data)?\s+retention|no\s+(?:data\s+)?retention|not\s+retained|never\s+retained|opt[\s-]out\s+of\s+training)\b"""
+)
 # Explicit affirmative statement forms required for prose DISCLOSED (outside tables/lists).
 AFFIRMATIVE_PRE_RE = re.compile(
     r"""(?i)\b(we\s+use|uses|using|powered\s+by|hosted\s+(?:by|on)|routes?\s+through|routed\s+through|processed\s+(?:by|via|through)|shared\s+with|sent\s+to|transmitted\s+to|integrated\s+with|sub[\s-]?processors?\s+include|providers?\s+include|such\s+as|including)\b"""
 )
+# Headings / list intros that deny every vendor listed beneath them ("We do not use:", "## Prohibited vendors").
+NEGATED_CONTEXT_RE = re.compile(
+    r"""(?i)\b((?:do\s+not|don't|does\s+not|doesn't|never|no\s+longer|cannot|will\s+not|won't)\s+(?:\w+\s+){0,2}(?:use|send|transmit|rely|work|engage|integrate)|(?:not|never|no\s+longer)\s+(?:used|approved|permitted|allowed)|unapproved|prohibited|forbidden|banned|stopped\s+using|ceased\s+using|removed|deprecated|former)\b"""
+)
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 TABLE_ROW_RE = re.compile(r"^[ \t]*\|.+\|[ \t]*$")
 
@@ -196,10 +216,19 @@ def _sha256_text(text: str) -> str:
 def _parse_policy_blocks(text: str) -> list[dict[str, Any]]:
     """Group lines into logical blocks, joining soft-wrapped prose lines while keeping exact line numbers."""
     raw_lines = text.splitlines()
+    # Blank out HTML comments (invisible to policy readers) without shifting line numbers.
+    visible = HTML_COMMENT_RE.sub(lambda m: re.sub(r"\S", " ", m.group(0)), text)
     blocks: list[dict[str, Any]] = []
     para_lines: list[tuple[int, str]] = []
+    negated_level = 0  # depth of the enclosing negated heading (0 = none)
+    negated_intro = False
+    open_item: dict[str, Any] | None = None  # list item that a following non-blank line continues
+
+    def _is_negated_context(s: str) -> bool:
+        return bool(NEGATED_CONTEXT_RE.search(s)) and not QUALIFIED_NEGATION_RE.search(s)
 
     def _flush_para() -> None:
+        nonlocal negated_intro
         if not para_lines:
             return
         start_ln = para_lines[0][0]
@@ -210,27 +239,46 @@ def _parse_policy_blocks(text: str) -> list[dict[str, Any]]:
             s = part.strip()
             if s:
                 blocks.append({"kind": "prose", "line": start_ln, "text": s, "raw_line": raw_lines[start_ln - 1].strip()})
+        last = parts[-1].strip()
+        is_intro = (
+            last.rstrip("*_ ").endswith(":")
+            or bool(re.search(r"\s[-=]{3,}$", last))  # setext heading
+            or bool(re.fullmatch(r"(\*\*|__).+\1", joined))  # bold line used as a heading
+        )
+        negated_intro = is_intro and _is_negated_context(last)
         para_lines.clear()
 
-    for idx, line in enumerate(raw_lines, start=1):
+    for idx, line in enumerate(visible.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             _flush_para()
+            open_item = None
             continue
         if TABLE_ROW_RE.match(line):
             _flush_para()
+            open_item = None
             # Skip markdown separator rows like | :--- | :--- |
             if re.fullmatch(r"[\s|:\-]+", stripped):
                 continue
-            blocks.append({"kind": "table", "line": idx, "text": stripped, "raw_line": stripped})
+            blocks.append({"kind": "table", "line": idx, "text": stripped, "raw_line": stripped, "negated_context": negated_intro or negated_level > 0})
             continue
         if LIST_ITEM_RE.match(line):
             _flush_para()
-            blocks.append({"kind": "list", "line": idx, "text": stripped, "raw_line": stripped})
+            open_item = {"kind": "list", "line": idx, "text": stripped, "raw_line": stripped, "negated_context": negated_intro or negated_level > 0}
+            blocks.append(open_item)
             continue
         if stripped.startswith("#"):
             _flush_para()
+            open_item = None
+            negated_intro = False
+            level = len(stripped) - len(stripped.lstrip("#"))
+            if negated_level == 0 or level <= negated_level:
+                negated_level = level if _is_negated_context(stripped) else 0
             blocks.append({"kind": "heading", "line": idx, "text": stripped, "raw_line": stripped})
+            continue
+        if open_item is not None:
+            # Markdown continuation line: "- OpenAI\n  is not used by us" is one statement.
+            open_item["text"] += " " + stripped
             continue
         para_lines.append((idx, stripped))
     _flush_para()
@@ -248,6 +296,14 @@ def host_to_vendor(host: str) -> str:
         if h in aliases or any(h == a.strip() for a in aliases):
             return vendor
     return h
+
+
+def _has_block_negation(blk: dict[str, Any]) -> bool:
+    """Return True if a block contains negation not solely expressing a table/list training or retention assurance."""
+    text = blk["text"]
+    if blk["kind"] in {"table", "list"} and not blk.get("negated_context"):
+        text = DATA_ASSURANCE_RE.sub(" ", text)
+    return bool(SENTENCE_NEGATION_RE.search(text))
 
 
 def _classify_vendor_mentions(
@@ -282,12 +338,14 @@ def _classify_vendor_mentions(
             if not m:
                 continue
 
-            has_neg = bool(SENTENCE_NEGATION_RE.search(blk["text"]))
+            has_neg = _has_block_negation(blk)
             has_qual = bool(QUALIFIED_NEGATION_RE.search(blk["text"]))
             before_match = blk["text"][:m.start()]
             has_aff = bool(AFFIRMATIVE_PRE_RE.search(before_match))
 
-            if has_neg:
+            if blk.get("negated_context"):
+                bucket_name, target = "neg", negated
+            elif has_neg:
                 if has_qual:
                     bucket_name, target = "review", review
                 else:
@@ -316,7 +374,7 @@ def _find_category_disclosure(policy_sources: list[dict[str, Any]], categories: 
         for blk in blocks:
             if blk["kind"] == "heading":
                 continue
-            if SENTENCE_NEGATION_RE.search(blk["text"]):
+            if blk.get("negated_context") or _has_block_negation(blk):
                 continue
             for cat in sorted(categories):
                 pat = CATEGORY_PATTERNS.get(cat)
@@ -600,16 +658,6 @@ def run_crosscheck(
     tool_git = git_info(Path(__file__).resolve().parent.parent)
     now_utc = dt.datetime.now(dt.timezone.utc)
     ref_today = today or now_utc.date()
-    abom_data = abom or generate_abom(repo, exclude_dirs=exclude_dirs)
-    policy_sources = _load_policy_sources(
-        repo,
-        git["commit"],
-        extra_policies=all_extra_policies,
-        policy_urls=all_policy_urls,
-        exclude_dirs=exclude_dirs,
-        discover_repo_policies=not use_strict,
-    )
-    privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
 
     wp = waivers_path
     if wp is None:
@@ -620,15 +668,36 @@ def run_crosscheck(
         elif (repo / "grc-waivers.json").is_file():
             wp = repo / "grc-waivers.json"
 
+    ignore_files: set[str] = set()
+    for gp in (config_path, wp):
+        if gp is not None:
+            try:
+                gpr = gp.resolve()
+                if repo in gpr.parents:
+                    ignore_files.add(gpr.relative_to(repo).as_posix())
+            except OSError:
+                continue
+
+    abom_data = abom or generate_abom(repo, exclude_dirs=exclude_dirs, ignore_files=ignore_files)
+    policy_sources = _load_policy_sources(
+        repo,
+        git["commit"],
+        extra_policies=all_extra_policies,
+        policy_urls=all_policy_urls,
+        exclude_dirs=exclude_dirs,
+        discover_repo_policies=not use_strict,
+    )
+    privacy_sources = [s for s in policy_sources if s["kind"] == "privacy"]
+
     waivers_doc = json.loads(wp.read_text(encoding="utf-8")) if wp is not None else None
     secret = hmac_secret if hmac_secret is not None else os.environ.get("GRC_WAIVER_SECRET")
     waiver_map = _evaluate_waivers(waivers_doc, ref_today, hmac_secret=secret, require_sig=require_waiver_sig)
 
     blocking_verdicts = {"UNDISCLOSED_RUNTIME", "NO_POLICY_DOC", "NEGATED_CONTRADICTION", "NEEDS_REVIEW"}
+    # PREEXISTING_BASELINE counts too, so a baseline regenerated with --baseline keeps its accepted gaps.
+    baseline_verdicts = {r["vendor"]: r.get("verdict") for r in (baseline or {}).get("results", [])}
     baseline_blocking = {
-        r["vendor"]
-        for r in (baseline or {}).get("results", [])
-        if r.get("verdict") in blocking_verdicts
+        v for v, verdict in baseline_verdicts.items() if verdict in blocking_verdicts | {"PREEXISTING_BASELINE"}
     }
 
     vendors_in_code: dict[str, dict[str, Any]] = {}
@@ -656,7 +725,7 @@ def run_crosscheck(
             continue
         vendor, sdk_category = sdk_info
         existing = vendors_in_code.get(vendor)
-        if existing and existing["runtime"]:
+        if existing and existing["runtime"] and (sdk_category == "model_download" or sdk_category in existing["categories"]):
             continue
         rt_ref = next((r for r in refs if r.get("scope", "runtime") in {"runtime", "unknown"}), None)
         chosen = rt_ref or refs[0]
@@ -675,9 +744,9 @@ def run_crosscheck(
             "host": sdk_host,
             "category": sdk_category,
             "file": chosen["file"],
-            "line": 1,
+            "line": chosen.get("line", 1),
             "sha256": chosen.get("sha256", ""),
-            "line_sha256": "",
+            "line_sha256": chosen.get("line_sha256", ""),
             "scope": scope_tag,
             "confidence": "medium",
             "region": None,
@@ -716,7 +785,8 @@ def run_crosscheck(
         is_fp_or_byok = vendor in first_party or vendor in byok
         if has_runtime and not is_fp_or_byok and ({"ai_api", "ai_proxy"} & info["categories"]):
             has_runtime_external_ai = True
-        sample_cites = (info["runtime"] + info["other"] + info["non_runtime"])[:4]
+        rt_cites = sorted(info["runtime"], key=lambda o: 1 if o.get("category") == "model_download" else 0)
+        sample_cites = (rt_cites + info["other"] + info["non_runtime"])[:4]
 
         aff_hits: list[dict[str, Any]] = []
         rev_hits: list[dict[str, Any]] = []
@@ -755,6 +825,14 @@ def run_crosscheck(
             else:
                 verdict = "UNKNOWN_HOST"
                 note = "Unlisted external HTTPS endpoint (not in built-in vendor catalog; review whether this is a third-party processor or AI service)."
+        elif neg_hits and aff_hits and has_runtime:
+            neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
+            if neg_waiver is not None:
+                verdict = "WAIVED_NEGATED"
+                note = f"Reviewed exception overriding conflicting disclosure/denial (approved by {neg_waiver['approver']}, expires {neg_waiver['expires_at']}): {neg_waiver['justification']}"
+            else:
+                verdict = "NEEDS_REVIEW"
+                note = "Possible internal policy contradiction: vendor appears in an affirmative disclosure and also in a direct denial; clarify policy wording or waive with allow_negated_override."
         elif neg_hits and has_runtime and not aff_hits:
             neg_waiver = valid_waiver if (valid_waiver and valid_waiver.get("allow_negated_override")) else None
             if neg_waiver is not None:
@@ -797,7 +875,12 @@ def run_crosscheck(
             verdict = "UNDISCLOSED_RUNTIME"
             note = "Possible disclosure gap under GDPR Art.28(2)/(4) & Art.13(1)(e), SOC 2 CC9.2/CC2.3 (privacy: P6.1/P6.4/P1.1), ISO 27001 A.5.19-A.5.22, DPDP Sec.8/11(1)(b)/16 (May 2027): runtime reference not disclosed by name or category."
 
-        if verdict in blocking_verdicts and vendor in baseline_blocking:
+        in_baseline = (verdict in blocking_verdicts and vendor in baseline_blocking) or (
+            require_named
+            and verdict == "DISCLOSED_BY_CATEGORY"
+            and (vendor in baseline_blocking or baseline_verdicts.get(vendor) == verdict)
+        )
+        if in_baseline:
             verdict = "PREEXISTING_BASELINE"
             note = f"Pre-existing in baseline snapshot (suppressed by --baseline): {note}"
 
@@ -833,7 +916,11 @@ def run_crosscheck(
                 }
                 for c in sample_cites
             ],
-            "policy_citations": (aff_hits or neg_hits or rev_hits or ([cat_hit] if cat_hit else []))[:3],
+            "policy_citations": (
+                [aff_hits[0], neg_hits[0], *aff_hits[1:2]]
+                if (aff_hits and neg_hits)
+                else (aff_hits or neg_hits or rev_hits or ([cat_hit] if cat_hit else []))
+            )[:3],
             "waiver": valid_waiver or bad_waiver,
         })
 
@@ -902,6 +989,12 @@ def run_crosscheck(
     }
 
 
+def _format_code_cite(c: dict[str, Any]) -> str:
+    lsha = c.get("line_sha256", "")[:8]
+    hashes = f"f:`{c['sha256'][:8]}` l:`{lsha}`" if lsha else f"f:`{c['sha256'][:8]}`"
+    return f"`{c['file']}:{c['line']}` ({hashes})"
+
+
 def render_crosscheck_markdown(report: dict[str, Any]) -> str:
     s = report.get("summary", {})
     ex_dirs = report.get("excluded_dirs", [])
@@ -930,10 +1023,7 @@ def render_crosscheck_markdown(report: dict[str, Any]) -> str:
         "| :--- | :--- | :---: | :---: | :--- | :--- | :--- |",
     ]
     for r in report.get("results", []):
-        cc = "<br>".join(
-            f"`{c['file']}:{c['line']}` (f:`{c['sha256'][:8]}` l:`{c.get('line_sha256', '')[:8]}`)"
-            for c in r.get("code_citations", [])[:2]
-        ) or "—"
+        cc = "<br>".join(_format_code_cite(c) for c in r.get("code_citations", [])[:2]) or "—"
         pc = "<br>".join(
             f"`{p['policy']}:{p['line']}` (`{p['sha256'][:8]}`)"
             for p in r.get("policy_citations", [])[:2]

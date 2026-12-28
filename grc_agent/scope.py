@@ -69,6 +69,19 @@ AI_PKG_NAMES = (
     "langchain-anthropic",
     "langchain_google_vertexai",
     "langchain-google-vertexai",
+    "langchain_google_genai",
+    "langchain-google-genai",
+    "langchain_groq",
+    "langchain-groq",
+    "langchain_mistralai",
+    "langchain-mistralai",
+    "langchain_cohere",
+    "langchain-cohere",
+    "langchain_together",
+    "langchain-together",
+    "langchain_fireworks",
+    "langchain-fireworks",
+    "langsmith",
     "langchain_aws",
     "langchain-aws",
     "langchain",
@@ -89,6 +102,8 @@ AI_PKG_NAMES = (
     "together",
     "fireworks",
     "deepseek",
+    "huggingface_hub",
+    "huggingface-hub",
     "replicate",
     "litellm",
     "portkey_ai",
@@ -117,6 +132,7 @@ _SCOPED_JS_ALTS = (
     r"@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|"
     r"@google-cloud/vertexai|@langchain/[a-z0-9_-]+|@ai-sdk/[a-z0-9_-]+|"
     r"@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@vercel/ai|"
+    r"@aws-sdk/client-bedrock(?:-agent)?(?:-runtime)?|langsmith|"
     r"@sentry/[a-z0-9_-]+|@mistralai/mistralai|@deepgram/sdk|@cerebras/cerebras_cloud_sdk|"
     r"@helicone/[a-z0-9_-]+|helicone|"
     r"cohere-ai|groq-sdk|together-ai|portkey-ai|posthog-node|posthog-js|langfuse|"
@@ -144,12 +160,13 @@ MULTI_LANG_IMPORT_RE = re.compile(
     rf"""(?im)^[ \t]*(?:use|using|import)[ \t]+(?:[a-z0-9_]+\.)*?({_ALT})(?:[:./"'\s;]|$)|^[ \t]*"[^"\n]*?({_ALT})(?:[:./"'\s;]|$)""",
 )
 MANIFEST_DEP_RE = re.compile(
-    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|@anthropic-ai/sdk|@modelcontextprotocol/sdk|@google/genai|@google/generative-ai|@google-cloud/vertexai|@ai-sdk/[a-z0-9_-]+|@openrouter/ai-sdk-provider|@azure-rest/ai-inference|@sentry/[a-z0-9_-]+|@helicone/[a-z0-9_-]+|posthog-node|posthog-js)(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
+    rf"""(?im)(?:^[ \t]*|['"])({_ALT}|{_SCOPED_JS_ALTS})(?:\s*(?:[<>=!~:;,'"]|$)|\[)"""
 )
 BEDROCK_HINT_RE = re.compile(r"(?i)\bbedrock(?:-runtime|-agent(?:-runtime)?)?\b")
 BEDROCK_CLIENT_CALL_RE = re.compile(
     r"""(?i)\bclient\s*\(\s*(?:service_name\s*=\s*)?['"]bedrock(?:-runtime|-agent(?:-runtime)?)?['"]"""
 )
+HF_INFERENCE_RE = re.compile(r"\b(?:Async)?InferenceClient\b")
 
 
 def is_env_like_file(name_l: str) -> bool:
@@ -183,7 +200,10 @@ def _normalize_ai_name(raw: str) -> str:
             return "aws_bedrock"
         if sub in {"google", "google_vertex"}:
             return "google_ai"
-        return sub
+        # Provider package names that differ from the catalog's SDK keys.
+        return {"mistral": "mistralai", "azure": "azure_openai", "togetherai": "together"}.get(sub, sub)
+    if r.startswith("@aws_sdk/client_bedrock"):
+        return "aws_bedrock"
     if r.startswith("@openrouter/"):
         return "openrouter"
     if r.startswith("@helicone/") or r == "helicone":
@@ -214,14 +234,34 @@ def _normalize_ai_name(raw: str) -> str:
         return "google.genai"
     if r == "google_generativeai":
         return "google.generativeai"
+    if r == "huggingface_hub":
+        return "huggingface_hub"
     return r
 
 
-def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
-    """Detect real AI SDK imports or manifest dependencies (ignores comments/prose strings)."""
+def _line_of_offset(txt: str, offset: int) -> int:
+    return txt.count("\n", 0, max(0, offset)) + 1
+
+
+def _record_sdk_hit(hits: dict[str, int], sdk: str, line_no: int) -> None:
+    if sdk not in hits or line_no < hits[sdk]:
+        hits[sdk] = max(1, line_no)
+
+
+def _find_token_line(raw_lines: list[str], pkg: str) -> int:
+    pats = {pkg.lower(), pkg.lower().replace("_", "-")}
+    for idx, line in enumerate(raw_lines, start=1):
+        low = line.lower()
+        if any(p in low for p in pats):
+            return idx
+    return 1
+
+
+def detect_ai_sdk_hits(rel: str, txt: str) -> dict[str, int]:
+    """Detect real AI SDK imports or manifest dependencies with 1-based line numbers (ignores comments/prose strings)."""
     name_l = Path(rel).name.lower()
     ext = Path(rel).suffix.lower()
-    found: set[str] = set()
+    hits: dict[str, int] = {}
 
     if name_l in {"requirements.txt", "pyproject.toml", "package.json"} or name_l.startswith("requirements-"):
         for m in MANIFEST_DEP_RE.finditer(txt):
@@ -238,8 +278,8 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             if norm == "boto3":
                 # boto3 alone in requirements.txt/pyproject.toml is generic AWS (e.g. S3); detect Bedrock in code
                 continue
-            found.add(norm)
-        return found
+            _record_sdk_hit(hits, norm, _line_of_offset(txt, m.start()))
+        return hits
 
     if ext in {".py", ".ipynb"}:
         py_txt = txt
@@ -257,28 +297,43 @@ def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
             except (ValueError, TypeError):
                 pass
         for m in PY_FROM_RE.finditer(py_txt):
-            found.add(_normalize_ai_name(m.group(1)))
-        if PY_FROM_GOOGLE_GENAI_RE.search(py_txt):
-            found.add("google.genai")
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(py_txt, m.start()))
+        for m in PY_FROM_GOOGLE_GENAI_RE.finditer(py_txt):
+            _record_sdk_hit(hits, "google.genai", _line_of_offset(py_txt, m.start()))
         for m in PY_IMPORT_LINE_RE.finditer(py_txt):
+            line_no = _line_of_offset(py_txt, m.start())
             for tok in PY_PKG_TOK_RE.finditer(m.group(1)):
-                found.add(_normalize_ai_name(tok.group(1)))
-        if "boto3" in found and not BEDROCK_HINT_RE.search(py_txt):
+                _record_sdk_hit(hits, _normalize_ai_name(tok.group(1)), line_no)
+        if "boto3" in hits and not BEDROCK_HINT_RE.search(py_txt):
             # Generic boto3 (S3/SQS/DynamoDB) without Bedrock reference is not an AI Bedrock client
-            found.discard("boto3")
-        elif BEDROCK_CLIENT_CALL_RE.search(py_txt):
-            found.add("boto3")
+            hits.pop("boto3", None)
+        else:
+            bm = BEDROCK_CLIENT_CALL_RE.search(py_txt)
+            if bm:
+                _record_sdk_hit(hits, "boto3", _line_of_offset(py_txt, bm.start()))
+        if "huggingface_hub" in hits:
+            hm = HF_INFERENCE_RE.search(py_txt)
+            if hm:
+                _record_sdk_hit(hits, "huggingface_inference", _line_of_offset(py_txt, hm.start()))
+        if ext == ".ipynb" and hits:
+            raw_lines = txt.splitlines()
+            hits = {sdk: _find_token_line(raw_lines, sdk) for sdk in hits}
     elif ext in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte"}:
         for m in JS_FROM_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1)))
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(txt, m.start()))
         for m in JS_DYN_IMPORT_RE.finditer(txt):
-            found.add(_normalize_ai_name(m.group(1)))
+            _record_sdk_hit(hits, _normalize_ai_name(m.group(1)), _line_of_offset(txt, m.start()))
     elif ext in {".go", ".rs", ".java", ".kt", ".kts", ".cs"}:
         for m in MULTI_LANG_IMPORT_RE.finditer(txt):
             raw_pkg = m.group(1) or m.group(2)
             if raw_pkg:
-                found.add(_normalize_ai_name(raw_pkg))
-    return found
+                _record_sdk_hit(hits, _normalize_ai_name(raw_pkg), _line_of_offset(txt, m.start()))
+    return hits
+
+
+def detect_ai_sdks_in_text(rel: str, txt: str) -> set[str]:
+    """Detect real AI SDK imports or manifest dependencies (ignores comments/prose strings)."""
+    return set(detect_ai_sdk_hits(rel, txt))
 
 
 def is_canonical_policy_doc(rel: str, kind: str) -> bool:
@@ -307,27 +362,53 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _in_git_worktree(repo: Path) -> bool:
+    """True for a repo root, or for a subdirectory (monorepo package) with files committed in the parent repo.
+
+    An untracked directory inside someone else's checkout (e.g. `.venv/site-packages`) is not treated as git.
+    """
+    if (repo / ".git").exists():
+        return True
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-tree", "HEAD"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def git_ignored_paths(repo: Path) -> tuple[str, ...]:
+    """Untracked, git-ignored paths relative to `repo` (wholly ignored directories end with `/`)."""
+    if not _in_git_worktree(repo):
+        return ()
+    cmd = ["git", "-C", str(repo), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    return tuple(os.fsdecode(p) for p in r.stdout.split(b"\0") if p) if r.returncode == 0 else ()
+
+
 def git_info(repo: Path) -> dict[str, str]:
     info = {"commit": "non-git", "branch": "unknown"}
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return info
     for key, args in (("commit", ["rev-parse", "HEAD"]), ("branch", ["rev-parse", "--abbrev-ref", "HEAD"])):
         try:
             r = subprocess.run(["git", "-C", str(repo)] + args, capture_output=True, text=True, timeout=5)
             if r.returncode == 0 and r.stdout.strip():
                 info[key] = r.stdout.strip()
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             break
     return info
 
 
 def git_changed_files(repo: Path) -> set[str] | None:
     """Return repo-relative paths changed vs HEAD (staged, unstaged, untracked), or None if unavailable."""
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return None
     changed: set[str] = set()
     cmds = [
-        ["git", "-C", str(repo), "diff", "--name-only", "HEAD"],
+        ["git", "-C", str(repo), "diff", "--name-only", "--relative", "HEAD"],
         ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
     ]
     for cmd in cmds:
@@ -335,13 +416,13 @@ def git_changed_files(repo: Path) -> set[str] | None:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
                 changed.update(line.strip() for line in r.stdout.splitlines() if line.strip())
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
     return changed
 
 
 def _tracked_files(repo: Path) -> set[str]:
-    if not (repo / ".git").exists():
+    if not _in_git_worktree(repo):
         return set()
     try:
         r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=60)

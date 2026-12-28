@@ -55,6 +55,9 @@ docker run --rm -v "$PWD:/repo:ro" grc-agent crosscheck /repo
   - Runs with `PYTHONSAFEPATH=1` (Python `3.11+`) so a PR cannot shadow `grc_agent/` or stdlib modules (e.g., `argparse.py`).
   - Fetches the base ref/SHA and exits with an error if the fetch fails (never treats failed fetch as "file absent").
   - Loads `.crosscheck.json`, `grc-waivers.json`, and any baseline **strictly from base**, writing safe defaults when absent on base so a PR cannot add its own first `.crosscheck.json` or waiver.
+  - With `path: apps/web`, uses `apps/web/.crosscheck.json` from base when it exists, otherwise the root file.
+  - Refuses to pass (when `fail-on-undisclosed` is `"true"`) if tracked files sit inside `out-dir`, because that folder is not scanned.
+  - With `comment-pr: "true"`, keeps one PR comment up to date instead of posting a new one per push.
   - Uses `git diff --quiet <base_sha> HEAD` (shallow-safe) to flag governance edits.
 - **Required in your own repository:** `.github/CODEOWNERS` in *this* repo protects only *this* repo. In your repo:
   - Copy and customize `.github/CODEOWNERS` (replacing `@Sandeep332005`) to cover `.github/CODEOWNERS`, `.github/workflows/`, `action.yml`, `.crosscheck.json`, `grc-waivers.json`, any baseline file (`*baseline*.json`), and root privacy/subprocessor/security policies (`PRIVACY*`, `SUBPROCESSORS.md`, `SECURITY*`, etc., plus any paths listed in `policy_files`).
@@ -90,7 +93,7 @@ These two committed reports are smoke tests showing noise filtering and commit a
   - `Blocking gaps present: False` **mainly reflects `self_hosted`**, which turns `11` providers into `INFO_SELF_HOSTED_OR_LIB` (`langfuse` is `FIRST_PARTY`, plus `38` unlisted `https://` `UNKNOWN_HOST` review URLs). The repo contains no privacy policy or subprocessor list (only a 289-byte `SECURITY.md`), so there was almost nothing to cross-check.
   - Demonstrates path-scope split (`aws_bedrock` `2/0/7`, `huggingface` `1/0/1`, `sentry` `1/8/0` incl. CI lockfiles), `8` local inference refs isolated, and cross-border regions (`eu-central-1`, `eu-west-1`, `eu-west-2`, `us-east-1`, `us-east5`).
 - **[`examples/benchmarks/gemini-cli/crosscheck.md`](examples/benchmarks/gemini-cli/crosscheck.md)** (upstream `origin/main` commit `60f8082b`; `--project-type=library --first-party=google_ai --policy=docs/resources/tos-privacy.md`):
-  - `google_ai` tagged **`FIRST_PARTY`** (`8/0/17`, including `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com`, and template-interpolated `${location}-aiplatform.googleapis.com`), `4` `DISCLOSED` docs/service hosts, `16` `UNKNOWN_HOST` URLs, `1` unscanned file `>1.5 MB`, and `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.
+  - `google_ai` tagged **`FIRST_PARTY`** (`8/0/17`, including `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com`, and template-interpolated `${location}-aiplatform.googleapis.com`), `5` `DISCLOSED` docs/service hosts, `15` `UNKNOWN_HOST` URLs, `1` unscanned file `>1.5 MB`, and `huggingface.co` (`packages/core/src/voice/whisperModelManager.ts:140` builds the URL; line `146` runs `fetch`) classified as **`MODEL_DOWNLOAD`** (`INFO`) via `/resolve/` URL matching.
 
 *(Synthetic fixture [`examples/flawed-ai-app`](examples/flawed-ai-app): `16/16` exact match, `precision=1.000`, `recall=1.000` — **from our own 7-file synthetic fixture only**, not real-world accuracy.)*
 
@@ -99,6 +102,7 @@ These two committed reports are smoke tests showing noise filtering and commit a
 - **`DISCLOSED`** is returned **only** for a vendor named in a markdown table row, a bullet/numbered list item, or a negation-free explicit affirmative sentence (`"we use X"`, `"powered by X"`), with soft-wrapped paragraph lines joined before matching.
 - **Unqualified denials** (`"We do not use OpenAI, Anthropic, or OpenRouter."`, `"We stopped using OpenRouter."`, `"OpenRouter is not a subprocessor."`, wrapped `"We never send your data to\nOpenRouter."`) return **`NEGATED_CONTRADICTION`** (blocking).
 - **Qualified or ambiguous mentions** (`"We never send personal data to OpenAI for training or any other purpose."`, bare prose) return **`NEEDS_REVIEW`** (blocking until clarified in a table/list or waived with strict boolean `"allow_negated_override": true`).
+- **Denied lists:** vendors listed under a denial (`"We do not use:"` followed by a list, or a heading such as `## Prohibited vendors`) return **`NEGATED_CONTRADICTION`**, wrapped list lines are read as one item, and HTML comments never count as disclosure.
 - Bare words `"replicate"` and `"cohere"` are removed from aliases, and `azure_openai` is separated from `openai`.
 - `NO_POLICY_DOC` blocks **only** runtime hits (never test-only hosts).
 - When `GRC_WAIVER_SECRET` is set, **every** waiver must carry a valid `hmac_sha256` signature (deleting the signature fails). Max waiver duration is `365` days.

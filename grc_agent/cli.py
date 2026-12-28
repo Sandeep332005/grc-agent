@@ -47,6 +47,32 @@ def _write_json(path: Path | None, obj: Any) -> None:
     _write_text(path, json.dumps(obj, indent=2) + "\n")
 
 
+def _repo_rel_ignore_files(repo_r: Path, config_path: Path | None, waivers_path: Path | None) -> set[str]:
+    """Return repo-relative posix paths of custom config/waiver governance files so ABOM never scans them as code."""
+    paths: list[Path] = []
+    for p in (config_path, waivers_path):
+        if p is not None:
+            paths.append(p)
+    cfg_file = config_path if (config_path and config_path.is_file()) else ((repo_r / ".crosscheck.json") if (repo_r / ".crosscheck.json").is_file() else None)
+    if cfg_file is not None:
+        try:
+            cfg = _read_json(cfg_file)
+            if isinstance(cfg, dict) and cfg.get("waivers_file"):
+                w = Path(str(cfg["waivers_file"]))
+                paths.append(w if w.is_absolute() else (repo_r / w))
+        except (ValueError, OSError):
+            pass
+    rel_set: set[str] = set()
+    for p in paths:
+        try:
+            pr = p.resolve()
+            if repo_r in pr.parents:
+                rel_set.add(pr.relative_to(repo_r).as_posix())
+        except OSError:
+            continue
+    return rel_set
+
+
 def cmd_scope(args: argparse.Namespace) -> int:
     scope = discover_scope(Path(args.repo), changed_only=args.changed_only)
     if args.json:
@@ -116,13 +142,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
         exclude_dirs=ex_dirs,
     )
     validated = _read_json(Path(args.validated)) if args.validated else None
-    abom = generate_abom(repo, exclude_dirs=ex_dirs)
+    cfg_p = Path(args.config) if args.config else None
+    w_p = Path(args.waivers) if args.waivers else None
+    ig_files = _repo_rel_ignore_files(repo_r, cfg_p, w_p)
+    abom = generate_abom(repo, exclude_dirs=ex_dirs, ignore_files=ig_files)
     xcheck = run_crosscheck(
         repo,
         evidence=ev,
         abom=abom,
-        waivers_path=Path(args.waivers) if args.waivers else None,
-        config_path=Path(args.config) if args.config else None,
+        waivers_path=w_p,
+        config_path=cfg_p,
         exclude_dirs=ex_dirs,
     )
 
@@ -230,9 +259,18 @@ def cmd_ledger_append(args: argparse.Namespace) -> int:
 
 def cmd_crosscheck(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
+    repo_r = repo.resolve()
     ex_dirs = {Path(d).resolve() for d in (args.exclude_dir or [])}
+    # This run's own baseline/output files may name vendors; excluding them stops self-reporting.
+    for own in (args.baseline, args.output):
+        own_p = Path(own).resolve() if own else None
+        if own_p and repo_r in own_p.parents and not (ex_dirs & set(own_p.parents)):
+            ex_dirs.add(own_p)
+    cfg_p = Path(args.config) if args.config else None
+    w_p = Path(args.waivers) if args.waivers else None
+    ig_files = _repo_rel_ignore_files(repo_r, cfg_p, w_p)
     ev = _read_json(Path(args.evidence)) if args.evidence else collect_evidence(repo, exclude_dirs=ex_dirs)
-    abom = _read_json(Path(args.abom)) if args.abom else generate_abom(repo, exclude_dirs=ex_dirs)
+    abom = _read_json(Path(args.abom)) if args.abom else generate_abom(repo, exclude_dirs=ex_dirs, ignore_files=ig_files)
     extra_p = [Path(p) for p in (args.policy or [])]
     baseline = _read_json(Path(args.baseline)) if args.baseline else None
     rep = run_crosscheck(
@@ -241,8 +279,8 @@ def cmd_crosscheck(args: argparse.Namespace) -> int:
         abom=abom,
         extra_policies=extra_p,
         policy_urls=args.policy_url or [],
-        waivers_path=Path(args.waivers) if args.waivers else None,
-        config_path=Path(args.config) if args.config else None,
+        waivers_path=w_p,
+        config_path=cfg_p,
         project_type=args.project_type,
         first_party_vendors=args.first_party or [],
         byok_providers=args.byok or [],
